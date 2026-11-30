@@ -41,13 +41,7 @@ def mysql_connection() -> typing.Generator[
     cursor: mysql.connector.cursor_cext.CMySQLCursor | None = None
 
     try:
-        connection = typing.cast(
-            mysql.connector.connection_cext.CMySQLConnection, cog.core.secret.connect()
-        )
-
-        if connection is None:
-            raise RuntimeError("Cannot connect to database")
-
+        connection = typing.cast(mysql.connector.connection_cext.CMySQLConnection, cog.core.secret.connect())
         cursor = connection.cursor()
         yield (connection, cursor)
         connection.commit()
@@ -56,16 +50,15 @@ def mysql_connection() -> typing.Generator[
 
         raise
     except mysql.connector.errors.Error:
-        if connection:
+        if connection is not None:
             connection.rollback()
 
         raise
     finally:
-        if cursor:
-            cursor.close()
-
-        if connection:
-            connection.close()
+        if cursor is not None:
+            _ = cursor.close()
+        if connection is not None:
+            _ = connection.close()
 
 
 def end(

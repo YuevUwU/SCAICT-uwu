@@ -68,3 +68,6 @@ dev = [
 
 [tool.uv]
 package = false
+
+[tool.basedpyright]
+typeCheckingMode = "recommended"
