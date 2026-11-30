@@ -113,7 +113,9 @@ def fetch_exactly_one_by_primary_key(
     query = f"SELECT * FROM `{table}` WHERE `{prim_name}` = %s"
     if lock_for_update:
         if cursor._connection._autocommit:  # pyright: ignore[reportPrivateUsage]
-            raise RuntimeError("When autocommit is enabled, it may not guarantee that row lock can prevent most of race condition")
+            raise RuntimeError(
+                "When autocommit is enabled, it may not guarantee that row lock can prevent most of race condition"
+            )
         query += " FOR UPDATE"
     cursor.execute(query, (prim_value,))
 

@@ -41,7 +41,9 @@ def mysql_connection() -> typing.Generator[
     cursor: mysql.connector.cursor_cext.CMySQLCursor | None = None
 
     try:
-        connection = typing.cast(mysql.connector.connection_cext.CMySQLConnection, cog.core.secret.connect())
+        connection = typing.cast(
+            mysql.connector.connection_cext.CMySQLConnection, cog.core.secret.connect()
+        )
         cursor = connection.cursor()
         yield (connection, cursor)
         connection.commit()
