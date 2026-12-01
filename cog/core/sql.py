@@ -56,6 +56,10 @@ def mysql_connection() -> typing.Generator[
             connection.rollback()
 
         raise
+    except BaseException:  # Including KeyboardInterrupt, SystemExit
+        if connection is not None:
+            connection.rollback()
+        raise
     finally:
         if cursor is not None:
             _ = cursor.close()
