@@ -3,6 +3,7 @@
 
 # Minimal Python Version: 3.11
 # Design primarily draws from SeaORM
+# Refer to https://www.sea-ql.org/SeaORM/docs/basic-crud/active-model/
 
 from __future__ import annotations
 
@@ -10,99 +11,42 @@ import collections
 import collections.abc
 import dataclasses
 import datetime
-import decimal
-import enum
-import time
 import typing
 
-if typing.TYPE_CHECKING:
-    import _typeshed  # https://github.com/python/typeshed/blob/main/stdlib/_typeshed/README.md
 import mysql.connector.cursor_cext
 import mysql.connector.types
 import typing_extensions
 
-
-class CommaFreeStrSet:
-    """A subset of set[str]. At the very least, ensure that invariants remain controllable."""
-
-    def __init__(self, values: collections.abc.Iterable[str] = ()) -> None:
-        self._inner: set[str] = set()
-        self.update(values)
-
-    @property
-    def inner(self) -> set[str]:
-        for value in self._inner:
-            try:
-                self._validate(value)
-            except Exception as e:
-                e.add_note("Invariant is broken")
-                raise
-        return self._inner.copy()
-
-    @staticmethod
-    def _validate(value: str) -> None:
-        if type(value) is not str:
-            raise TypeError(f"Expected str, got {type(value).__name__}")
-        if "," in value:
-            raise ValueError(f"Comma is not allowed: {value!r}")
-        # XXX: Required to test if it's okay to use in sql syntax as string
-        # Including empty str only and such as `",b"` and `a,` (set(["", "b"]) and set(["a", ""]))
-        # if "" in value:
-        #     raise ValueError(f"Empty str is not allowed: {value!r}")
-
-    def __contains__(self, value: object) -> bool:
-        return value in self.inner
-
-    def __iter__(self) -> collections.abc.Iterator[str]:
-        return iter(self.inner)
-
-    def __len__(self) -> int:
-        return len(self.inner)
-
-    def add(self, value: str) -> None:
-        self._validate(value)
-        self._inner.add(value)
-
-    def discard(self, value: str) -> None:
-        self._inner.discard(value)
-
-    def update(self, *others: collections.abc.Iterable[str]) -> None:
-        values = [value for other in others for value in other]
-        for value in values:
-            self._validate(value)
-        self._inner.update(values)
-
-    @typing_extensions.override
-    def __repr__(self) -> str:
-        return f"{type(self).__name__}({self._inner!r})"
-
-    @typing_extensions.override
-    def __str__(self) -> str:
-        return ",".join(self.inner)
-
-
-# XXX: Some type may not be type of primary key. Not sure if there is some edge cases.
-#   `mysql-connector-python/lib/mysql/connector/conversion.py` may be helpful
-#   Some info may be lost by converting to Python type
-# non-None MySQLConvertibleType (not including composite primary key)
-MySQLConvertiblePrimaryType = (
-    decimal.Decimal
-    | bytes
-    | datetime.date
-    | datetime.datetime
-    | float
-    | int
-    | str
-    | datetime.time
-    | datetime.timedelta
-    | enum.Enum
-    | bool
-    | time.struct_time
+# After weighing convenience against potential namespace pollution, consider re-exporting them via `__all__`
+from cog.core.sql_active_value import (
+    ActivePrimaryValue,
+    ActiveValue,
+    Omitted,
+    Set,
+    Unchanged,
+)
+from cog.core.sql_type_ext import (
+    CommaFreeStrSet,
+    MySQLConvertiblePrimaryType,
+    MySQLConvertibleTypeExt,
 )
 
+if typing.TYPE_CHECKING:
+    import _typeshed  # https://github.com/python/typeshed/blob/main/stdlib/_typeshed/README.md
 
-# TODO: primary key value type
+# Restrict for `from package import *`
+__all__ = [
+    "UserRecord",
+    "UserRecordPatch",
+    "fetch_exactly_one_by_primary_key",
+    "upsert",
+]
+
+
 def fetch_exactly_one_by_primary_key(
+    # XXX: Consider redesigning autocommit verification or not
+    #   This will pollute all its user, and there may be other scenerio will break the guarantee.
+    connection: mysql.connector.connection_cext.CMySQLConnection,
     cursor: mysql.connector.cursor_cext.CMySQLCursor,
     table: str,
     prim_name: str,
@@ -112,7 +56,7 @@ def fetch_exactly_one_by_primary_key(
 ) -> dict[str, mysql.connector.types.RowItemType] | None:
     query = f"SELECT * FROM `{table}` WHERE `{prim_name}` = %s"
     if lock_for_update:
-        if cursor._connection._autocommit:  # pyright: ignore[reportPrivateUsage]
+        if connection.autocommit:
             raise RuntimeError(
                 "When autocommit is enabled, it may not guarantee that row lock can prevent most of race condition"
             )
@@ -142,7 +86,7 @@ def upsert(
     table: str,
     prim_name: str,
     prim_value: MySQLConvertiblePrimaryType,
-    col_kv: dict[str, Set[V]],
+    col_kv: dict[str, Set[MySQLConvertibleTypeExt]],
 ) -> None:
     col_kv = dict(col_kv)  # we will pop it
     if prim_name in col_kv and col_kv.pop(prim_name).value != prim_value:
@@ -153,7 +97,14 @@ def upsert(
         )
     # XXX: Actually we may able to use .keys() and .values() in 3.7+
     items: list[tuple[str, mysql.connector.types.MySQLConvertibleType]] = [
-        (k, v.value if not isinstance(v.value, CommaFreeStrSet) else v.value.__str__())
+        (
+            k,
+            (
+                v.value
+                if not isinstance(v.value, CommaFreeStrSet)
+                else v.value.to_mysql_value()
+            ),
+        )
         for (k, v) in col_kv.items()
     ]
     keys: tuple[str, ...]
@@ -176,7 +127,7 @@ Gen: typing.TypeAlias = collections.abc.Generator[GenT, None, None]
 
 
 # FIXME: typing.Any here, all usage are Any
-def iter_fields(
+def _iter_fields(
     dataclass_obj: _typeshed.DataclassInstance,
 ) -> Gen[tuple[str, typing.Any]]:
     """Lazily yield (name, value) pairs for a dataclass instance's fields.
@@ -197,35 +148,13 @@ def iter_fields(
     )
 
 
-PVT = MySQLConvertiblePrimaryType | CommaFreeStrSet
-VT = mysql.connector.types.MySQLConvertibleType | CommaFreeStrSet
-
-PV = typing.TypeVar("PV", bound=PVT)
-V = typing.TypeVar("V", bound=VT)
-
-
-@dataclasses.dataclass(frozen=True)
-class Set(typing.Generic[V]):
-    value: V
-
-
-@dataclasses.dataclass(frozen=True)
-class Unchanged(typing.Generic[V]):
-    value: V
-
-
-@dataclasses.dataclass(frozen=True)
-class Default:
-    pass
-
-
-# TODO: Default variant may be useful for auto-increment type
-ActivePrimaryValue: typing.TypeAlias = Set[PV] | Unchanged[PV]
-ActiveValue: typing.TypeAlias = Set[V] | Unchanged[V] | Default
-
-
 @dataclasses.dataclass(frozen=True)
 class UserModel:
+    # pylint: disable=invalid-name, too-many-instance-attributes
+    # TODO: We need something like #[serde(rename = "type")],
+    #   if we want to resolve the diagnostic invalid-name.
+    #   The field name will directly be used in SQL Statement.
+    #   Ask DB Designer and O&M to resolve `too-many-instance-attributes`
     _table_name: typing.ClassVar[str] = "user"
     _primary_key: typing.ClassVar[str] = "uid"
     uid: int
@@ -251,12 +180,14 @@ class UserRecord(UserModel):
     @classmethod
     def from_sql(
         cls,
+        connection: mysql.connector.connection_cext.CMySQLConnection,
         cursor: mysql.connector.cursor_cext.CMySQLCursor,
         uid: int,
         *,
         lock_for_update: bool = True,
     ) -> UserRecord | None:
         data = fetch_exactly_one_by_primary_key(
+            connection,
             cursor,
             cls._table_name,
             cls._primary_key,
@@ -267,9 +198,9 @@ class UserRecord(UserModel):
         if data is None:
             return None
 
-        # FIXME: How to let static type checking pass
-        # d: dict[str, Set[VT]]
-        # UserRecordPatchDict
+        # FIXME: How to let static type checking pass, tried:
+        #   d: dict[str, Set[MySQLConvertibleTypeExt]]
+        #   UserRecordPatchDict
         d: dict[str, Set[typing.Any]] = {
             k: Set(v if not isinstance(v, set) else CommaFreeStrSet(v))
             for (k, v) in data.items()
@@ -277,18 +208,18 @@ class UserRecord(UserModel):
 
         record = UserRecordPatch(**d)
 
-        for key, val in iter_fields(record):
+        for key, val in _iter_fields(record):
             match val:
                 case Set(_):
                     pass
-                case Default():
+                case Omitted():
                     raise RuntimeError(
                         f"SQL is not return all fields, such as the field `{key}`"
                     )
                 case _:
                     typing_extensions.assert_never(val)
 
-        return UserRecord(**{k: v.value for k, v in iter_fields(record)})
+        return UserRecord(**{k: v.value for k, v in _iter_fields(record)})
 
     def to_patch(self) -> UserRecordPatch:
         # XXX: ChatGPT think this usage of asdict (deepcopy) may be unneccessary cost, but I think it may break mutable container in UserRecord...maybe(?)
@@ -300,27 +231,39 @@ class UserRecord(UserModel):
 
 @dataclasses.dataclass
 class UserRecordPatch:
+    # pylint: disable=invalid-name, too-many-instance-attributes
+    # TODO: `UserRecord` and `UserRecordPatch` should have the same field names but different types;
+    #   consider consolidating them.
     _record_type: typing.ClassVar[type[UserRecord]] = UserRecord
     uid: ActivePrimaryValue[int]
-    DCname: ActiveValue[str | None] = Default()
-    DCMail: ActiveValue[str | None] = Default()
-    githubName: ActiveValue[str | None] = Default()
-    githubMail: ActiveValue[str | None] = Default()
-    loveuwu: ActiveValue[bool] = Default()
-    point: ActiveValue[int] = Default()
-    ticket: ActiveValue[int] = Default()
-    charge_combo: ActiveValue[int] = Default()
-    next_lottery: ActiveValue[int] = Default()
-    last_charge: ActiveValue[datetime.datetime] = Default()
-    last_comment: ActiveValue[datetime.date] = Default()
-    today_comments: ActiveValue[int] = Default()
-    admkey: ActiveValue[str | None] = Default()
+    DCname: ActiveValue[str | None] = dataclasses.field(default_factory=Omitted)
+    DCMail: ActiveValue[str | None] = dataclasses.field(default_factory=Omitted)
+    githubName: ActiveValue[str | None] = dataclasses.field(default_factory=Omitted)
+    githubMail: ActiveValue[str | None] = dataclasses.field(default_factory=Omitted)
+    loveuwu: ActiveValue[bool] = dataclasses.field(default_factory=Omitted)
+    point: ActiveValue[int] = dataclasses.field(default_factory=Omitted)
+    ticket: ActiveValue[int] = dataclasses.field(default_factory=Omitted)
+    charge_combo: ActiveValue[int] = dataclasses.field(default_factory=Omitted)
+    next_lottery: ActiveValue[int] = dataclasses.field(default_factory=Omitted)
+    last_charge: ActiveValue[datetime.datetime] = dataclasses.field(
+        default_factory=Omitted
+    )
+    last_comment: ActiveValue[datetime.date] = dataclasses.field(
+        default_factory=Omitted
+    )
+    today_comments: ActiveValue[int] = dataclasses.field(default_factory=Omitted)
+    admkey: ActiveValue[str | None] = dataclasses.field(default_factory=Omitted)
 
     def to_sql(self, cursor: mysql.connector.cursor_cext.CMySQLCursor) -> None:
         RT = self._record_type
-        primary_key = RT._primary_key  # pyright: ignore[reportPrivateUsage]
-        to_upsert: dict[str, Set[VT]] = {}
-        for key, val in iter_fields(self):
+        table_name = (
+            RT._table_name  # pyright: ignore[reportPrivateUsage] # pylint: disable=protected-access
+        )
+        primary_key = (
+            RT._primary_key  # pyright: ignore[reportPrivateUsage] # pylint: disable=protected-access
+        )
+        to_upsert: dict[str, Set[MySQLConvertibleTypeExt]] = {}
+        for key, val in _iter_fields(self):
             if key == primary_key:
                 continue
             if isinstance(val, Set):
@@ -329,7 +272,7 @@ class UserRecordPatch:
             return
         upsert(
             cursor,
-            RT._table_name,  # pyright: ignore[reportPrivateUsage]
+            table_name,
             primary_key,
             getattr(self, primary_key).value,
             to_upsert,
