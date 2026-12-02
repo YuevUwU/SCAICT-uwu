@@ -69,7 +69,6 @@ class Charge(discord.ext.commands.Cog):
         # cached_change: UserDict = UserDict()
         with cog.core.sql.mysql_connection() as c:
             connection, cursor = c
-            # XXX: check with a better method, because the module on the running machine have no `_connection` attribute :skull:
             assert (
                 connection.autocommit is False
             ), "Unsafe operation at restoring downtime point due to commit automatically."
