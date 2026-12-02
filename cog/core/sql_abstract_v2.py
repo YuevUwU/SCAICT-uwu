@@ -149,7 +149,48 @@ def _iter_fields(
 
 
 @dataclasses.dataclass(frozen=True)
-class UserModel:
+class Model(typing.Protocol):
+    _table_name: typing.ClassVar[str]
+    # XXX: These tables have no real primary_key: ctf_history, game
+    _primary_key: typing.ClassVar[str]
+
+
+_M = typing.TypeVar("_M", bound=Model)
+
+
+@dataclasses.dataclass(frozen=True)
+class Record(Model, typing.Protocol[_M]):
+    # XXX: For variadic parameters, consider using an Query class
+    #   Via `cls, *args: typing.Any, **kwargs: typing.Any`, pylint will argue:
+    #     Number of parameters was 3 in 'Record.from_sql' and is now 5 in overriding 'UserRecord.from_sql' method (arguments-differ)
+    #     Variadics removed in overriding 'UserRecord.from_sql' method (arguments-differ)
+    #   Use specific args and types for now
+    @classmethod
+    def from_sql(
+        cls,
+        connection: mysql.connector.connection_cext.CMySQLConnection,
+        cursor: mysql.connector.cursor_cext.CMySQLCursor,
+        uid: int,
+        *,
+        lock_for_update: bool = True,
+    ) -> typing.Self | None: ...
+
+    def to_patch(self) -> RecordPatch[_M]: ...
+
+
+@dataclasses.dataclass
+class RecordPatch(typing.Protocol[_M]):
+    # Note: "ClassVar" type cannot include type variables
+    # _record_type: typing.ClassVar[type[Record[_M]]]
+
+    @property
+    def _record_type(self) -> type[Record[_M]]: ...
+
+    def to_sql(self, cursor: mysql.connector.cursor_cext.CMySQLCursor) -> None: ...
+
+
+@dataclasses.dataclass(frozen=True)
+class UserModel(Model):
     # pylint: disable=invalid-name, too-many-instance-attributes
     # TODO: We need something like #[serde(rename = "type")],
     #   if we want to resolve the diagnostic invalid-name.
@@ -176,8 +217,9 @@ class UserModel:
 # A frozen class cannot inherit from a class that is not frozen
 @typing.final
 @dataclasses.dataclass(frozen=True)
-class UserRecord(UserModel):
+class UserRecord(UserModel, Record[UserModel]):
     @classmethod
+    @typing_extensions.override
     def from_sql(
         cls,
         connection: mysql.connector.connection_cext.CMySQLConnection,
@@ -221,6 +263,7 @@ class UserRecord(UserModel):
 
         return UserRecord(**{k: v.value for k, v in _iter_fields(record)})
 
+    @typing_extensions.override
     def to_patch(self) -> UserRecordPatch:
         # XXX: ChatGPT think this usage of asdict (deepcopy) may be unneccessary cost, but I think it may break mutable container in UserRecord...maybe(?)
         d: dict[str, Unchanged[typing.Any]] = {
@@ -229,12 +272,12 @@ class UserRecord(UserModel):
         return UserRecordPatch(**d)
 
 
+@typing.final
 @dataclasses.dataclass
-class UserRecordPatch:
+class UserRecordPatch(RecordPatch[UserModel]):
     # pylint: disable=invalid-name, too-many-instance-attributes
     # TODO: `UserRecord` and `UserRecordPatch` should have the same field names but different types;
     #   consider consolidating them.
-    _record_type: typing.ClassVar[type[UserRecord]] = UserRecord
     uid: ActivePrimaryValue[int]
     DCname: ActiveValue[str | None] = dataclasses.field(default_factory=Omitted)
     DCMail: ActiveValue[str | None] = dataclasses.field(default_factory=Omitted)
@@ -254,6 +297,12 @@ class UserRecordPatch:
     today_comments: ActiveValue[int] = dataclasses.field(default_factory=Omitted)
     admkey: ActiveValue[str | None] = dataclasses.field(default_factory=Omitted)
 
+    @property
+    @typing_extensions.override
+    def _record_type(self) -> type[Record[UserModel]]:
+        return UserRecord
+
+    @typing_extensions.override
     def to_sql(self, cursor: mysql.connector.cursor_cext.CMySQLCursor) -> None:
         RT = self._record_type
         table_name = (
