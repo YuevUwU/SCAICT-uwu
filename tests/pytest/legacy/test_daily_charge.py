@@ -3,15 +3,12 @@ from __future__ import annotations
 
 # Standard imports
 import datetime
+import random
 import unittest
 
 # Local imports
 import cog.core.sql_abstract
 import cog.daily_charge
-
-YUEVUWU = 1
-PANBOYU = 2
-WALNUT = 3
 
 
 # TODO: specify downtime_list with argument
@@ -87,23 +84,21 @@ class TestIsCrossDay(unittest.TestCase):
 
 
 class TestDailyChargeIntegrationTest(unittest.TestCase):
-    """
-    There will be three Variable:
+    @staticmethod
+    def _random_uid() -> int:
+        return random.randint(0, 1 << 64 - 1)
 
-    ```
-    is_forgivable: bool # sign before downtime and not loss combo
-    ```
-    """
-
-    def test_panboyu3980(self) -> None:
+    def test_last_charge_before_downtime(self) -> None:
+        uid = self._random_uid()
         last_charge = datetime.datetime(2025, 3, 13, 9, 5, 0)
+        charge_at = datetime.datetime(2025, 4, 12, 17, 26, 0)
         is_forgivable = cog.daily_charge.Charge.is_forgivable(last_charge)
         self.assertTrue(is_forgivable)
 
         delta = cog.daily_charge.Charge.reward(
-            user_or_uid=PANBOYU,
+            user_or_uid=uid,
             last_charge=last_charge,
-            executed_at=datetime.datetime(2025, 4, 12, 17, 26, 0),
+            executed_at=charge_at,
             orig_combo=11,
             orig_point=1445,
             orig_ticket=4,
@@ -111,22 +106,24 @@ class TestDailyChargeIntegrationTest(unittest.TestCase):
             testing=True,
         )
         expected = cog.core.sql_abstract.UserRecord(
-            uid=PANBOYU,
+            uid=uid,
             charge_combo=12,
             point=1450,
-            last_charge=datetime.datetime(2025, 4, 12, 17, 26, 0),
+            last_charge=charge_at,
         )
         self.assertEqual(delta, expected)
 
-    def test_w4lnu7__(self) -> None:
+    def test_last_charge_before_downtime_lost_combo(self) -> None:
+        uid = self._random_uid()
         last_charge = datetime.datetime(2025, 3, 12, 21, 15, 0)
+        charge_at = datetime.datetime(2025, 4, 12, 20, 56, 0)
         is_forgivable = cog.daily_charge.Charge.is_forgivable(last_charge)
         self.assertFalse(is_forgivable)
 
         delta = cog.daily_charge.Charge.reward(
-            user_or_uid=WALNUT,
+            user_or_uid=uid,
             last_charge=last_charge,
-            executed_at=datetime.datetime(2025, 4, 12, 20, 56, 0),
+            executed_at=charge_at,
             orig_combo=24,
             orig_point=2564,
             orig_ticket=4,
@@ -134,22 +131,24 @@ class TestDailyChargeIntegrationTest(unittest.TestCase):
             testing=True,
         )
         expected = cog.core.sql_abstract.UserRecord(
-            uid=WALNUT,
+            uid=uid,
             charge_combo=1,
             point=2569,
-            last_charge=datetime.datetime(2025, 4, 12, 20, 56, 0),
+            last_charge=charge_at,
         )
         self.assertEqual(delta, expected)
 
-    def test_hatakutsu_yuevu(self) -> None:
+    def test_last_charge_on_downtime_and_charge_in_next_day(self) -> None:
+        uid = self._random_uid()
         last_charge = datetime.datetime(2025, 4, 12, 16, 27, 0)
+        charge_at = datetime.datetime(2025, 4, 13, 2, 47, 0)
         is_forgivable = cog.daily_charge.Charge.is_forgivable(last_charge)
         self.assertFalse(is_forgivable)
 
         delta = cog.daily_charge.Charge.reward(
-            user_or_uid=YUEVUWU,
+            user_or_uid=uid,
             last_charge=last_charge,
-            executed_at=datetime.datetime(2025, 4, 13, 2, 47, 0),
+            executed_at=charge_at,
             orig_combo=2,
             orig_point=2751 - 5,
             orig_ticket=8,
@@ -157,10 +156,10 @@ class TestDailyChargeIntegrationTest(unittest.TestCase):
             testing=True,
         )
         expected = cog.core.sql_abstract.UserRecord(
-            uid=YUEVUWU,
+            uid=uid,
             charge_combo=3,
             point=2751,
-            last_charge=datetime.datetime(2025, 4, 13, 2, 47, 0),
+            last_charge=charge_at,
         )
         self.assertEqual(delta, expected)
 
