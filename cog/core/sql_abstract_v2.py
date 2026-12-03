@@ -113,6 +113,9 @@ def upsert(
     keys_s = ",".join(f"`{k}`" for k in keys)
     upd_s = ",".join(f"{k}=%s" for k, _ in items)
     # XXX: What if identifier itself have backtick?
+    # XXX: In general, you should try to avoid using an ON DUPLICATE KEY UPDATE clause on tables with **multiple unique indexes**. 
+    #   https://dev.mysql.com/doc/refman/8.0/en/insert-on-duplicate.html
+    #   Required to evaluate some unexpected traps
     sql = f"""
     INSERT INTO `{table}` (`{prim_name}`, {keys_s})
     VALUES ({",".join(["%s"] * (1 + len(vals)))})
@@ -189,7 +192,7 @@ class RecordPatch(typing.Protocol[_M]):
     @property
     def _record_type(self) -> type[Record[_M]]: ...
 
-    def to_sql(self, cursor: mysql.connector.cursor_cext.CMySQLCursor) -> None: ...
+    def upsert_to_sql(self, cursor: mysql.connector.cursor_cext.CMySQLCursor) -> None: ...
 
 
 @dataclasses.dataclass(frozen=True)
@@ -306,7 +309,7 @@ class UserRecordPatch(RecordPatch[UserModel]):
         return UserRecord
 
     @typing_extensions.override
-    def to_sql(self, cursor: mysql.connector.cursor_cext.CMySQLCursor) -> None:
+    def upsert_to_sql(self, cursor: mysql.connector.cursor_cext.CMySQLCursor) -> None:
         RT = self._record_type
         table_name = (
             RT._table_name  # pyright: ignore[reportPrivateUsage] # pylint: disable=protected-access
