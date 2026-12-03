@@ -98,9 +98,9 @@ class TestDynamicTypeSpecChecking(unittest.TestCase):
                 getattr(record, "__dataclass_params__").frozen, f"{prefix=}"
             )
 
-            self.assertTrue(isinstance(model, mod.Model), f"{prefix=}")
-            self.assertTrue(isinstance(record, mod.Record), f"{prefix=}")
-            self.assertTrue(isinstance(patch, mod.RecordPatch), f"{prefix=}")
+            self.assertIsInstance(model, mod.Model, f"{prefix=}")
+            self.assertIsInstance(record, mod.Record, f"{prefix=}")
+            self.assertIsInstance(patch, mod.RecordPatch, f"{prefix=}")
 
             # class UserRecord(Record[UserModel])
             # Inherit from *Model is optional, as long as they have the same spec
