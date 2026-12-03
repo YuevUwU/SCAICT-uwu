@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import abc
 import collections
 import collections.abc
 import dataclasses
@@ -113,7 +114,7 @@ def upsert(
     keys_s = ",".join(f"`{k}`" for k in keys)
     upd_s = ",".join(f"{k}=%s" for k, _ in items)
     # XXX: What if identifier itself have backtick?
-    # XXX: In general, you should try to avoid using an ON DUPLICATE KEY UPDATE clause on tables with **multiple unique indexes**. 
+    # XXX: In general, you should try to avoid using an ON DUPLICATE KEY UPDATE clause on tables with **multiple unique indexes**.
     #   https://dev.mysql.com/doc/refman/8.0/en/insert-on-duplicate.html
     #   Required to evaluate some unexpected traps
     sql = f"""
@@ -163,13 +164,17 @@ _M = typing.TypeVar("_M", bound=Model)
 
 
 @dataclasses.dataclass(frozen=True)
-@typing.runtime_checkable
-class Record(Model, typing.Protocol[_M]):
+class Record(Model, abc.ABC, typing.Generic[_M]):
     # XXX: For variadic parameters, consider using an Query class
     #   Via `cls, *args: typing.Any, **kwargs: typing.Any`, pylint will argue:
     #     Number of parameters was 3 in 'Record.from_sql' and is now 5 in overriding 'UserRecord.from_sql' method (arguments-differ)
     #     Variadics removed in overriding 'UserRecord.from_sql' method (arguments-differ)
     #   Use specific args and types for now
+
+    @classmethod
+    @abc.abstractmethod
+    def _patch_type(cls) -> type[RecordPatch[_M]]: ...
+
     @classmethod
     def from_sql(
         cls,
@@ -178,21 +183,83 @@ class Record(Model, typing.Protocol[_M]):
         uid: int,
         *,
         lock_for_update: bool = True,
-    ) -> typing.Self | None: ...
+    ) -> typing.Self | None:
 
-    def to_patch(self) -> RecordPatch[_M]: ...
+        data = fetch_exactly_one_by_primary_key(
+            connection,
+            cursor,
+            cls._table_name,
+            cls._primary_key,
+            uid,
+            lock_for_update=lock_for_update,
+        )
+
+        if data is None:
+            return None
+
+        # FIXME: How to let static type checking pass, tried:
+        #   d: dict[str, Set[MySQLConvertibleTypeExt]]
+        #   UserRecordPatchDict
+        d: dict[str, Set[typing.Any]] = {
+            k: Set(v if not isinstance(v, set) else CommaFreeStrSet(v))
+            for (k, v) in data.items()
+        }
+
+        record = cls._patch_type()(**d)
+
+        for key, val in _iter_fields(record):
+            match val:
+                case Set(_):
+                    pass
+                case Omitted():
+                    raise RuntimeError(
+                        f"SQL is not return all fields, such as the field `{key}`"
+                    )
+                case _:
+                    typing_extensions.assert_never(val)
+
+        return cls(**{k: v.value for k, v in _iter_fields(record)})
+
+    def to_patch(self) -> RecordPatch[_M]:
+        # XXX: ChatGPT think this usage of asdict (deepcopy) may be unneccessary cost, but I think it may break mutable container in UserRecord...maybe(?)
+        d: dict[str, Unchanged[typing.Any]] = {
+            k: Unchanged(v) for k, v in dataclasses.asdict(self).items()
+        }
+        return self._patch_type()(**d)
 
 
 @dataclasses.dataclass
-@typing.runtime_checkable
-class RecordPatch(typing.Protocol[_M]):
+class RecordPatch(abc.ABC, typing.Generic[_M]):
     # Note: "ClassVar" type cannot include type variables
     # _record_type: typing.ClassVar[type[Record[_M]]]
 
-    @property
-    def _record_type(self) -> type[Record[_M]]: ...
+    @classmethod
+    @abc.abstractmethod
+    def _record_type(cls) -> type[Record[_M]]: ...
 
-    def upsert_to_sql(self, cursor: mysql.connector.cursor_cext.CMySQLCursor) -> None: ...
+    def upsert_to_sql(self, cursor: mysql.connector.cursor_cext.CMySQLCursor) -> None:
+        rt = self._record_type()
+        table_name = (
+            rt._table_name  # pyright: ignore[reportPrivateUsage] # pylint: disable=protected-access
+        )
+        primary_key = (
+            rt._primary_key  # pyright: ignore[reportPrivateUsage] # pylint: disable=protected-access
+        )
+        to_upsert: dict[str, Set[MySQLConvertibleTypeExt]] = {}
+        for key, val in _iter_fields(self):
+            if key == primary_key:
+                continue
+            if isinstance(val, Set):
+                to_upsert[key] = val
+        if not to_upsert:
+            return
+        upsert(
+            cursor,
+            table_name,
+            primary_key,
+            getattr(self, primary_key).value,
+            to_upsert,
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -225,57 +292,8 @@ class UserModel(Model):
 @dataclasses.dataclass(frozen=True)
 class UserRecord(UserModel, Record[UserModel]):
     @classmethod
-    @typing_extensions.override
-    def from_sql(
-        cls,
-        connection: mysql.connector.connection_cext.CMySQLConnection,
-        cursor: mysql.connector.cursor_cext.CMySQLCursor,
-        uid: int,
-        *,
-        lock_for_update: bool = True,
-    ) -> UserRecord | None:
-        data = fetch_exactly_one_by_primary_key(
-            connection,
-            cursor,
-            cls._table_name,
-            cls._primary_key,
-            uid,
-            lock_for_update=lock_for_update,
-        )
-
-        if data is None:
-            return None
-
-        # FIXME: How to let static type checking pass, tried:
-        #   d: dict[str, Set[MySQLConvertibleTypeExt]]
-        #   UserRecordPatchDict
-        d: dict[str, Set[typing.Any]] = {
-            k: Set(v if not isinstance(v, set) else CommaFreeStrSet(v))
-            for (k, v) in data.items()
-        }
-
-        record = UserRecordPatch(**d)
-
-        for key, val in _iter_fields(record):
-            match val:
-                case Set(_):
-                    pass
-                case Omitted():
-                    raise RuntimeError(
-                        f"SQL is not return all fields, such as the field `{key}`"
-                    )
-                case _:
-                    typing_extensions.assert_never(val)
-
-        return UserRecord(**{k: v.value for k, v in _iter_fields(record)})
-
-    @typing_extensions.override
-    def to_patch(self) -> UserRecordPatch:
-        # XXX: ChatGPT think this usage of asdict (deepcopy) may be unneccessary cost, but I think it may break mutable container in UserRecord...maybe(?)
-        d: dict[str, Unchanged[typing.Any]] = {
-            k: Unchanged(v) for k, v in dataclasses.asdict(self).items()
-        }
-        return UserRecordPatch(**d)
+    def _patch_type(cls) -> type[RecordPatch[UserModel]]:
+        return UserRecordPatch
 
 
 @typing.final
@@ -303,35 +321,10 @@ class UserRecordPatch(RecordPatch[UserModel]):
     today_comments: ActiveValue[int] = dataclasses.field(default_factory=Omitted)
     admkey: ActiveValue[str | None] = dataclasses.field(default_factory=Omitted)
 
-    @property
+    @classmethod
     @typing_extensions.override
-    def _record_type(self) -> type[Record[UserModel]]:
+    def _record_type(cls) -> type[Record[UserModel]]:
         return UserRecord
-
-    @typing_extensions.override
-    def upsert_to_sql(self, cursor: mysql.connector.cursor_cext.CMySQLCursor) -> None:
-        RT = self._record_type
-        table_name = (
-            RT._table_name  # pyright: ignore[reportPrivateUsage] # pylint: disable=protected-access
-        )
-        primary_key = (
-            RT._primary_key  # pyright: ignore[reportPrivateUsage] # pylint: disable=protected-access
-        )
-        to_upsert: dict[str, Set[MySQLConvertibleTypeExt]] = {}
-        for key, val in _iter_fields(self):
-            if key == primary_key:
-                continue
-            if isinstance(val, Set):
-                to_upsert[key] = val
-        if not to_upsert:
-            return
-        upsert(
-            cursor,
-            table_name,
-            primary_key,
-            getattr(self, primary_key).value,
-            to_upsert,
-        )
 
 
 # This won't resolve the type error in from_sql

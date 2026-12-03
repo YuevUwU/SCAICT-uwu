@@ -99,8 +99,18 @@ class TestDynamicTypeSpecChecking(unittest.TestCase):
             )
 
             self.assertIsInstance(model, mod.Model, f"{prefix=}")
-            self.assertIsInstance(record, mod.Record, f"{prefix=}")
-            self.assertIsInstance(patch, mod.RecordPatch, f"{prefix=}")
+            self.assertTrue(
+                issubclass(
+                    record, mod.Record
+                ),  # pyright: ignore[reportUnnecessaryIsInstance]
+                f"{prefix=}",
+            )
+            self.assertTrue(
+                issubclass(
+                    patch, mod.RecordPatch
+                ),  # pyright: ignore[reportUnnecessaryIsInstance]
+                f"{prefix=}",
+            )
 
             # class UserRecord(Record[UserModel])
             # Inherit from *Model is optional, as long as they have the same spec
@@ -166,4 +176,6 @@ class TestDynamicTypeSpecChecking(unittest.TestCase):
                         mod_active.ActiveValue[record_member_types[f.name]],
                         f"{prefix=},{f.name=}",
                     )
-                    self.assertEqual(f.default_factory, mod.Omitted, f"{prefix=}")
+                    self.assertEqual(
+                        f.default_factory, mod_active.Omitted, f"{prefix=}"
+                    )
