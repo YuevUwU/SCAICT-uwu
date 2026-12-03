@@ -270,7 +270,7 @@ class UserRecord(UserModel, Record[UserModel]):
     def to_patch(self) -> UserRecordPatch:
         # XXX: ChatGPT think this usage of asdict (deepcopy) may be unneccessary cost, but I think it may break mutable container in UserRecord...maybe(?)
         d: dict[str, Unchanged[typing.Any]] = {
-            k: Unchanged(v) for k, v in dataclasses.asdict(self)
+            k: Unchanged(v) for k, v in dataclasses.asdict(self).items()
         }
         return UserRecordPatch(**d)
 
