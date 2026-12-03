@@ -166,14 +166,14 @@ class TestDynamicTypeSpecChecking(unittest.TestCase):
                 if f.name == model._primary_key:
                     self.assertEqual(
                         patch_member_types[f.name],
-                        mod_active.ActivePrimaryValue[record_member_types[f.name]],
+                        mod_active.ActivePrimaryValueExt[record_member_types[f.name]],
                         f"{prefix=},{f.name=}",
                     )
                     self.assertIs(f.default, MISSING, f"{prefix=}")
                 else:
                     self.assertEqual(
                         patch_member_types[f.name],
-                        mod_active.ActiveValue[record_member_types[f.name]],
+                        mod_active.ActiveValueExt[record_member_types[f.name]],
                         f"{prefix=},{f.name=}",
                     )
                     self.assertEqual(

@@ -18,10 +18,14 @@ import mysql.connector.cursor_cext
 import mysql.connector.types
 import typing_extensions
 
+import cog.core.sql_active_value
+import cog.core.sql_type_ext
+
 # After weighing convenience against potential namespace pollution, consider re-exporting them via `__all__`
 from cog.core.sql_active_value import (
     ActivePrimaryValue,
-    ActiveValue,
+    ActivePrimaryValueExt,
+    ActiveValueExt,
     Omitted,
     Set,
     Unchanged,
@@ -29,6 +33,7 @@ from cog.core.sql_active_value import (
 from cog.core.sql_type_ext import (
     CommaFreeStrSet,
     MySQLConvertiblePrimaryType,
+    MySQLConvertiblePrimaryTypeExt,
     MySQLConvertibleTypeExt,
 )
 
@@ -87,7 +92,7 @@ def upsert(
     table: str,
     prim_name: str,
     prim_value: MySQLConvertiblePrimaryType,
-    col_kv: dict[str, Set[MySQLConvertibleTypeExt]],
+    col_kv: dict[str, Set[mysql.connector.types.MySQLConvertibleType]],
 ) -> None:
     col_kv = dict(col_kv)  # we will pop it
     if prim_name in col_kv and col_kv.pop(prim_name).value != prim_value:
@@ -97,17 +102,7 @@ def upsert(
             f"What to update if no non-primary field is provided (Primary: {prim_name!r}={prim_value!r})"
         )
     # XXX: Actually we may able to use .keys() and .values() in 3.7+
-    items: list[tuple[str, mysql.connector.types.MySQLConvertibleType]] = [
-        (
-            k,
-            (
-                v.value
-                if not isinstance(v.value, CommaFreeStrSet)
-                else v.value.to_mysql_value()
-            ),
-        )
-        for (k, v) in col_kv.items()
-    ]
+    items = [(k, v.value) for (k, v) in col_kv.items()]
     keys: tuple[str, ...]
     vals: tuple[mysql.connector.types.MySQLConvertibleType, ...]
     keys, vals = zip(*items, strict=True)
@@ -152,19 +147,26 @@ def _iter_fields(
     )
 
 
+_PT = typing.TypeVar("_PT", bound=MySQLConvertiblePrimaryTypeExt)
+
+
 @dataclasses.dataclass(frozen=True)
 @typing.runtime_checkable
-class Model(typing.Protocol):
+class Model(typing.Protocol[_PT]):
     _table_name: typing.ClassVar[str]
     # XXX: These tables have no real primary_key: ctf_history, game
     _primary_key: typing.ClassVar[str]
 
+    def _primary_key_value(self) -> _PT: ...
 
-_M = typing.TypeVar("_M", bound=Model)
+
+# XXX: Should Model have primary key type as generic?
+#   or is there better way than `typing.Any` to write it?
+_M = typing.TypeVar("_M", bound=Model[typing.Any])
 
 
 @dataclasses.dataclass(frozen=True)
-class Record(Model, abc.ABC, typing.Generic[_M]):
+class Record(Model[_PT], abc.ABC, typing.Generic[_M, _PT]):
     # XXX: For variadic parameters, consider using an Query class
     #   Via `cls, *args: typing.Any, **kwargs: typing.Any`, pylint will argue:
     #     Number of parameters was 3 in 'Record.from_sql' and is now 5 in overriding 'UserRecord.from_sql' method (arguments-differ)
@@ -173,14 +175,14 @@ class Record(Model, abc.ABC, typing.Generic[_M]):
 
     @classmethod
     @abc.abstractmethod
-    def _patch_type(cls) -> type[RecordPatch[_M]]: ...
+    def _patch_type(cls) -> type[RecordPatch[_M, _PT]]: ...
 
     @classmethod
-    def from_sql(
+    def _from_sql(
         cls,
         connection: mysql.connector.connection_cext.CMySQLConnection,
         cursor: mysql.connector.cursor_cext.CMySQLCursor,
-        uid: int,
+        primary_key_value: _PT,
         *,
         lock_for_update: bool = True,
     ) -> typing.Self | None:
@@ -190,17 +192,14 @@ class Record(Model, abc.ABC, typing.Generic[_M]):
             cursor,
             cls._table_name,
             cls._primary_key,
-            uid,
+            cog.core.sql_type_ext.ext_to_orig(primary_key_value),
             lock_for_update=lock_for_update,
         )
 
         if data is None:
             return None
 
-        # FIXME: How to let static type checking pass, tried:
-        #   d: dict[str, Set[MySQLConvertibleTypeExt]]
-        #   UserRecordPatchDict
-        d: dict[str, Set[typing.Any]] = {
+        d: dict[str, Set[MySQLConvertibleTypeExt]] = {
             k: Set(v if not isinstance(v, set) else CommaFreeStrSet(v))
             for (k, v) in data.items()
         }
@@ -220,7 +219,19 @@ class Record(Model, abc.ABC, typing.Generic[_M]):
 
         return cls(**{k: v.value for k, v in _iter_fields(record)})
 
-    def to_patch(self) -> RecordPatch[_M]:
+    @classmethod
+    @abc.abstractmethod
+    def from_sql(
+        cls,
+        connection: mysql.connector.connection_cext.CMySQLConnection,
+        cursor: mysql.connector.cursor_cext.CMySQLCursor,
+        primary_key_value: _PT,
+        /,
+        *,
+        lock_for_update: bool = True,
+    ) -> typing.Self | None: ...
+
+    def to_patch(self) -> RecordPatch[_M, _PT]:
         # XXX: ChatGPT think this usage of asdict (deepcopy) may be unneccessary cost, but I think it may break mutable container in UserRecord...maybe(?)
         d: dict[str, Unchanged[typing.Any]] = {
             k: Unchanged(v) for k, v in dataclasses.asdict(self).items()
@@ -229,13 +240,13 @@ class Record(Model, abc.ABC, typing.Generic[_M]):
 
 
 @dataclasses.dataclass
-class RecordPatch(abc.ABC, typing.Generic[_M]):
+class RecordPatch(abc.ABC, typing.Generic[_M, _PT]):
     # Note: "ClassVar" type cannot include type variables
     # _record_type: typing.ClassVar[type[Record[_M]]]
 
     @classmethod
     @abc.abstractmethod
-    def _record_type(cls) -> type[Record[_M]]: ...
+    def _record_type(cls) -> type[Record[_M, _PT]]: ...
 
     def upsert_to_sql(self, cursor: mysql.connector.cursor_cext.CMySQLCursor) -> None:
         rt = self._record_type()
@@ -245,25 +256,30 @@ class RecordPatch(abc.ABC, typing.Generic[_M]):
         primary_key = (
             rt._primary_key  # pyright: ignore[reportPrivateUsage] # pylint: disable=protected-access
         )
-        to_upsert: dict[str, Set[MySQLConvertibleTypeExt]] = {}
+        primary_key_value_ext: ActivePrimaryValueExt[_PT] = getattr(self, primary_key)
+        primary_key_value: ActivePrimaryValue[MySQLConvertiblePrimaryType] = (
+            cog.core.sql_active_value.ext_to_orig(primary_key_value_ext)
+        )
+        to_upsert: dict[str, Set[mysql.connector.types.MySQLConvertibleType]] = {}
         for key, val in _iter_fields(self):
             if key == primary_key:
                 continue
+            val: ActiveValueExt[MySQLConvertibleTypeExt]
             if isinstance(val, Set):
-                to_upsert[key] = val
+                to_upsert[key] = Set(cog.core.sql_type_ext.ext_to_orig(val.value))
         if not to_upsert:
             return
         upsert(
             cursor,
             table_name,
             primary_key,
-            getattr(self, primary_key).value,
+            primary_key_value.value,
             to_upsert,
         )
 
 
 @dataclasses.dataclass(frozen=True)
-class UserModel(Model):
+class UserModel(Model[int]):
     # pylint: disable=invalid-name, too-many-instance-attributes
     # TODO: We need something like #[serde(rename = "type")],
     #   if we want to resolve the diagnostic invalid-name.
@@ -286,60 +302,60 @@ class UserModel(Model):
     today_comments: int
     admkey: str | None
 
+    @typing_extensions.override
+    def _primary_key_value(self) -> int:
+        return self.uid
+
 
 # A frozen class cannot inherit from a class that is not frozen
 @typing.final
 @dataclasses.dataclass(frozen=True)
-class UserRecord(UserModel, Record[UserModel]):
+class UserRecord(UserModel, Record[UserModel, int]):
     @classmethod
-    def _patch_type(cls) -> type[RecordPatch[UserModel]]:
+    @typing_extensions.override
+    def from_sql(
+        cls,
+        connection: mysql.connector.connection_cext.CMySQLConnection,
+        cursor: mysql.connector.cursor_cext.CMySQLCursor,
+        uid: int,
+        /,
+        *,
+        lock_for_update: bool = True,
+    ):
+        return cls._from_sql(connection, cursor, uid)
+
+    @classmethod
+    @typing_extensions.override
+    def _patch_type(cls) -> type[UserRecordPatch]:
         return UserRecordPatch
 
 
 @typing.final
 @dataclasses.dataclass
-class UserRecordPatch(RecordPatch[UserModel]):
+class UserRecordPatch(RecordPatch[UserModel, int]):
     # pylint: disable=invalid-name, too-many-instance-attributes
     # TODO: `UserRecord` and `UserRecordPatch` should have the same field names but different types;
     #   consider consolidating them.
-    uid: ActivePrimaryValue[int]
-    DCname: ActiveValue[str | None] = dataclasses.field(default_factory=Omitted)
-    DCMail: ActiveValue[str | None] = dataclasses.field(default_factory=Omitted)
-    githubName: ActiveValue[str | None] = dataclasses.field(default_factory=Omitted)
-    githubMail: ActiveValue[str | None] = dataclasses.field(default_factory=Omitted)
-    loveuwu: ActiveValue[bool] = dataclasses.field(default_factory=Omitted)
-    point: ActiveValue[int] = dataclasses.field(default_factory=Omitted)
-    ticket: ActiveValue[int] = dataclasses.field(default_factory=Omitted)
-    charge_combo: ActiveValue[int] = dataclasses.field(default_factory=Omitted)
-    next_lottery: ActiveValue[int] = dataclasses.field(default_factory=Omitted)
-    last_charge: ActiveValue[datetime.datetime] = dataclasses.field(
+    uid: ActivePrimaryValueExt[int]
+    DCname: ActiveValueExt[str | None] = dataclasses.field(default_factory=Omitted)
+    DCMail: ActiveValueExt[str | None] = dataclasses.field(default_factory=Omitted)
+    githubName: ActiveValueExt[str | None] = dataclasses.field(default_factory=Omitted)
+    githubMail: ActiveValueExt[str | None] = dataclasses.field(default_factory=Omitted)
+    loveuwu: ActiveValueExt[bool] = dataclasses.field(default_factory=Omitted)
+    point: ActiveValueExt[int] = dataclasses.field(default_factory=Omitted)
+    ticket: ActiveValueExt[int] = dataclasses.field(default_factory=Omitted)
+    charge_combo: ActiveValueExt[int] = dataclasses.field(default_factory=Omitted)
+    next_lottery: ActiveValueExt[int] = dataclasses.field(default_factory=Omitted)
+    last_charge: ActiveValueExt[datetime.datetime] = dataclasses.field(
         default_factory=Omitted
     )
-    last_comment: ActiveValue[datetime.date] = dataclasses.field(
+    last_comment: ActiveValueExt[datetime.date] = dataclasses.field(
         default_factory=Omitted
     )
-    today_comments: ActiveValue[int] = dataclasses.field(default_factory=Omitted)
-    admkey: ActiveValue[str | None] = dataclasses.field(default_factory=Omitted)
+    today_comments: ActiveValueExt[int] = dataclasses.field(default_factory=Omitted)
+    admkey: ActiveValueExt[str | None] = dataclasses.field(default_factory=Omitted)
 
     @classmethod
     @typing_extensions.override
-    def _record_type(cls) -> type[Record[UserModel]]:
+    def _record_type(cls) -> type[UserRecord]:
         return UserRecord
-
-
-# This won't resolve the type error in from_sql
-# class UserRecordPatchDict(typing.TypedDict, total=False):
-#     uid: typing.Required[ActivePrimaryValue[int]]
-#     DCname: ActiveValue[str | None]
-#     DCMail: ActiveValue[str | None]
-#     githubName: ActiveValue[str | None]
-#     githubMail: ActiveValue[str | None]
-#     loveuwu: ActiveValue[bool]
-#     point: ActiveValue[int]
-#     ticket: ActiveValue[int]
-#     charge_combo: ActiveValue[int]
-#     next_lottery: ActiveValue[int]
-#     last_charge: ActiveValue[datetime.datetime]
-#     last_comment: ActiveValue[datetime.date]
-#     today_comments: ActiveValue[int]
-#     admkey: ActiveValue[str | None]

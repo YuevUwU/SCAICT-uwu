@@ -5,6 +5,7 @@ import datetime
 import decimal
 import enum
 import time
+import typing
 
 import mysql.connector.types
 import typing_extensions
@@ -95,3 +96,21 @@ MySQLConvertiblePrimaryType = (
 
 MySQLConvertiblePrimaryTypeExt = MySQLConvertiblePrimaryType | CommaFreeStrSet
 MySQLConvertibleTypeExt = mysql.connector.types.MySQLConvertibleType | CommaFreeStrSet
+
+
+@typing.overload
+def ext_to_orig(
+    ext: MySQLConvertiblePrimaryTypeExt,
+) -> MySQLConvertiblePrimaryType: ...
+
+
+@typing.overload
+def ext_to_orig(
+    ext: MySQLConvertibleTypeExt,
+) -> mysql.connector.types.MySQLConvertibleType: ...
+
+
+def ext_to_orig(
+    ext: MySQLConvertiblePrimaryTypeExt | MySQLConvertibleTypeExt,
+) -> MySQLConvertiblePrimaryType | mysql.connector.types.MySQLConvertibleType:
+    return ext.to_mysql_value() if isinstance(ext, CommaFreeStrSet) else ext
