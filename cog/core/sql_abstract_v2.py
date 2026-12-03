@@ -149,6 +149,7 @@ def _iter_fields(
 
 
 @dataclasses.dataclass(frozen=True)
+@typing.runtime_checkable
 class Model(typing.Protocol):
     _table_name: typing.ClassVar[str]
     # XXX: These tables have no real primary_key: ctf_history, game
@@ -159,6 +160,7 @@ _M = typing.TypeVar("_M", bound=Model)
 
 
 @dataclasses.dataclass(frozen=True)
+@typing.runtime_checkable
 class Record(Model, typing.Protocol[_M]):
     # XXX: For variadic parameters, consider using an Query class
     #   Via `cls, *args: typing.Any, **kwargs: typing.Any`, pylint will argue:
@@ -179,6 +181,7 @@ class Record(Model, typing.Protocol[_M]):
 
 
 @dataclasses.dataclass
+@typing.runtime_checkable
 class RecordPatch(typing.Protocol[_M]):
     # Note: "ClassVar" type cannot include type variables
     # _record_type: typing.ClassVar[type[Record[_M]]]
