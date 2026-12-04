@@ -3,6 +3,7 @@ import re
 import unittest
 from dataclasses import MISSING, dataclass, fields, is_dataclass
 from typing import (
+    Any,
     Generic,
     TypeVar,
     get_args,
@@ -81,9 +82,9 @@ class TestDynamicTypeSpecChecking(unittest.TestCase):
             # TODO: use obj returned from inspect.getmembers, or use dir() for name only and use fullname instead
             #   Requiring to refactor all_prefix and common_prefix
             #   This is for no fail fast, common prefix will still check inconsistent field
-            model: type[mod.Model] = getattr(mod, f"{prefix}Model")
-            record: type[mod.Record[mod.Model]] = getattr(mod, f"{prefix}Record")
-            patch: type[mod.RecordPatch[mod.Model]] = getattr(
+            model: type[mod.Model[Any]] = getattr(mod, f"{prefix}Model")
+            record: type[mod.Record[Any, Any]] = getattr(mod, f"{prefix}Record")
+            patch: type[mod.RecordPatch[Any, Any]] = getattr(
                 mod, f"{prefix}RecordPatch"
             )
 
@@ -112,25 +113,14 @@ class TestDynamicTypeSpecChecking(unittest.TestCase):
                 f"{prefix=}",
             )
 
-            # class UserRecord(Record[UserModel])
-            # Inherit from *Model is optional, as long as they have the same spec
-            self.assertIs(
-                next(
-                    get_args(base)[0]
-                    for base in get_original_bases(record)
-                    if get_origin(base) is mod.Record
-                ),
-                model,
-            )
-
-            # class UserRecordPatch(RecordPatch[UserModel])
+            # class UserRecordPatch(RecordPatch[UserRecord, int])
             self.assertIs(
                 next(
                     get_args(base)[0]
                     for base in get_original_bases(patch)
                     if get_origin(base) is mod.RecordPatch
                 ),
-                model,
+                record,
             )
 
             # Same field name
