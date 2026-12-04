@@ -184,7 +184,7 @@ class Record(Model[_PT], abc.ABC, typing.Generic[_M, _PT]):
         cursor: mysql.connector.cursor_cext.CMySQLCursor,
         primary_key_value: _PT,
         *,
-        lock_for_update: bool = True,
+        lock_for_update: bool,
     ) -> typing.Self | None:
 
         data = fetch_exactly_one_by_primary_key(
@@ -322,7 +322,7 @@ class UserRecord(UserModel, Record[UserModel, int]):
         *,
         lock_for_update: bool = True,
     ):
-        return cls._from_sql(connection, cursor, uid)
+        return cls._from_sql(connection, cursor, uid, lock_for_update=lock_for_update)
 
     @classmethod
     @typing_extensions.override
