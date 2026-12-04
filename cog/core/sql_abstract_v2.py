@@ -12,6 +12,7 @@ import collections
 import collections.abc
 import dataclasses
 import datetime
+import enum
 import typing
 
 import mysql.connector.cursor_cext
@@ -49,10 +50,35 @@ __all__ = [
 ]
 
 
+@typing.overload
+def fetch_exactly_one_by_primary_key(
+    # XXX: if you really send, I don't care
+    connection: None | mysql.connector.connection_cext.CMySQLConnection,
+    cursor: mysql.connector.cursor_cext.CMySQLCursor,
+    table: str,
+    prim_name: str,
+    prim_value: MySQLConvertiblePrimaryType,
+    *,
+    lock_for_update: typing.Literal[False],
+) -> dict[str, mysql.connector.types.RowItemType] | None: ...
+
+
+@typing.overload
+def fetch_exactly_one_by_primary_key(
+    connection: mysql.connector.connection_cext.CMySQLConnection,
+    cursor: mysql.connector.cursor_cext.CMySQLCursor,
+    table: str,
+    prim_name: str,
+    prim_value: MySQLConvertiblePrimaryType,
+    *,
+    lock_for_update: typing.Literal[True],
+) -> dict[str, mysql.connector.types.RowItemType] | None: ...
+
+
 def fetch_exactly_one_by_primary_key(
     # XXX: Consider redesigning autocommit verification or not
     #   This will pollute all its user, and there may be other scenerio will break the guarantee.
-    connection: mysql.connector.connection_cext.CMySQLConnection,
+    connection: mysql.connector.connection_cext.CMySQLConnection | None,
     cursor: mysql.connector.cursor_cext.CMySQLCursor,
     table: str,
     prim_name: str,
@@ -62,6 +88,8 @@ def fetch_exactly_one_by_primary_key(
 ) -> dict[str, mysql.connector.types.RowItemType] | None:
     query = f"SELECT * FROM `{table}` WHERE `{prim_name}` = %s"
     if lock_for_update:
+        if connection is None:
+            raise TypeError("connection is required when lock_for_update is True")
         if connection.autocommit:
             raise RuntimeError(
                 "When autocommit is enabled, it may not guarantee that row lock can prevent most of race condition"
@@ -86,14 +114,46 @@ def fetch_exactly_one_by_primary_key(
     return dict(zip(field_names, row))
 
 
-# Equivalent to cog.core.sql.write
-def upsert(
+class UpsertOneStatus(enum.Enum):
+    INSERTED = 1
+    UPDATED = 2
+    UNCHANGED = 0
+    INSERTED_OR_UNCHANGED = -1
+
+    @classmethod
+    def from_affected_rows(
+        cls,
+        connection: mysql.connector.connection_cext.CMySQLConnection,
+        cursor: mysql.connector.cursor_cext.CMySQLCursor,
+    ):
+        match cursor.rowcount:
+            case 0:
+                return cls.UNCHANGED
+            case 1 if bool(
+                connection.client_flags
+                & mysql.connector.constants.ClientFlag.FOUND_ROWS
+            ):
+                return cls.INSERTED_OR_UNCHANGED
+            case 1:
+                return cls.INSERTED
+            case 2:
+                return cls.UPDATED
+            case affected_rows:
+                raise ValueError(f"Invalid affected_rows: {affected_rows}")
+
+
+def _insert(
+    # XXX: Lazy to write overload
+    connection: mysql.connector.connection_cext.CMySQLConnection,
     cursor: mysql.connector.cursor_cext.CMySQLCursor,
     table: str,
     prim_name: str,
     prim_value: MySQLConvertiblePrimaryType,
     col_kv: dict[str, Set[mysql.connector.types.MySQLConvertibleType]],
-) -> None:
+    *,
+    lock_result_for_update: bool,
+    or_update: bool,
+) -> tuple[dict[str, mysql.connector.types.RowItemType], UpsertOneStatus]:
     col_kv = dict(col_kv)  # we will pop it
     if prim_name in col_kv and col_kv.pop(prim_name).value != prim_value:
         raise ValueError("Provided a primary key and value twice, with ambiguity")
@@ -107,18 +167,80 @@ def upsert(
     vals: tuple[mysql.connector.types.MySQLConvertibleType, ...]
     keys, vals = zip(*items, strict=True)
     keys_s = ",".join(f"`{k}`" for k in keys)
-    upd_s = ",".join(f"{k}=%s" for k, _ in items)
     # XXX: What if identifier itself have backtick?
-    # XXX: In general, you should try to avoid using an ON DUPLICATE KEY UPDATE clause on tables with **multiple unique indexes**.
-    #   https://dev.mysql.com/doc/refman/8.0/en/insert-on-duplicate.html
-    #   Required to evaluate some unexpected traps
     sql = f"""
     INSERT INTO `{table}` (`{prim_name}`, {keys_s})
     VALUES ({",".join(["%s"] * (1 + len(vals)))})
-    ON DUPLICATE KEY UPDATE
-        {upd_s}
     """
+    if or_update:
+        # XXX: In general, you should try to avoid using an ON DUPLICATE KEY UPDATE clause on tables with **multiple unique indexes**.
+        #   https://dev.mysql.com/doc/refman/8.0/en/insert-on-duplicate.html
+        #   Required to evaluate some unexpected traps
+        upd_s = ",".join(f"{k}=%s" for k, _ in items)
+        sql += f"ON DUPLICATE KEY UPDATE {upd_s}"
     cursor.execute(sql, (prim_value,) + vals + vals)
+
+    status = UpsertOneStatus.from_affected_rows(connection, cursor)
+
+    result = fetch_exactly_one_by_primary_key(
+        connection,
+        cursor,
+        table,
+        prim_name,
+        prim_value,
+        lock_for_update=lock_result_for_update,
+    )
+
+    assert result is not None
+
+    return (result, status)
+
+
+def insert(
+    connection: mysql.connector.connection_cext.CMySQLConnection,
+    cursor: mysql.connector.cursor_cext.CMySQLCursor,
+    table: str,
+    prim_name: str,
+    prim_value: MySQLConvertiblePrimaryType,
+    col_kv: dict[str, Set[mysql.connector.types.MySQLConvertibleType]],
+    *,
+    lock_result_for_update: bool,
+) -> tuple[dict[str, mysql.connector.types.RowItemType], UpsertOneStatus]:
+    result, status = _insert(
+        connection,
+        cursor,
+        table,
+        prim_name,
+        prim_value,
+        col_kv,
+        lock_result_for_update=lock_result_for_update,
+        or_update=False,
+    )
+    assert status is not UpsertOneStatus.UPDATED
+    return (result, status)
+
+
+# Equivalent to cog.core.sql.write
+def upsert(
+    connection: mysql.connector.connection_cext.CMySQLConnection,
+    cursor: mysql.connector.cursor_cext.CMySQLCursor,
+    table: str,
+    prim_name: str,
+    prim_value: MySQLConvertiblePrimaryType,
+    col_kv: dict[str, Set[mysql.connector.types.MySQLConvertibleType]],
+    *,
+    lock_result_for_update: bool,
+) -> tuple[dict[str, mysql.connector.types.RowItemType], UpsertOneStatus]:
+    return _insert(
+        connection,
+        cursor,
+        table,
+        prim_name,
+        prim_value,
+        col_kv,
+        lock_result_for_update=lock_result_for_update,
+        or_update=True,
+    )
 
 
 GenT = typing.TypeVar("GenT")
@@ -160,13 +282,22 @@ class Model(typing.Protocol[_PT]):
     def _primary_key_value(self) -> _PT: ...
 
 
-# XXX: Should Model have primary key type as generic?
-#   or is there better way than `typing.Any` to write it?
-_M = typing.TypeVar("_M", bound=Model[typing.Any])
+# Ruff(F821) / Runtime: Undefined name `Record`
+_R = typing.TypeVar("_R", bound="Record[typing.Any, typing.Any]")
 
 
 @dataclasses.dataclass(frozen=True)
-class Record(Model[_PT], abc.ABC, typing.Generic[_M, _PT]):
+# XXX: _R is a Curiously Recurring Template Pattern
+#   UserRecord should put itself in _R
+#   Not strict but if `_R` is specified as a `Record` type other than itself,
+#   it becomes highly inconvenient in other contexts where the return type is permitted to be `typing.Self`.
+#
+#   This is to make sure it will not be faken with other Record with same Model[_PT]
+#
+#   Sometimes, typing.Self can't represent it,
+#   which will happens in implementation of _patch_type,
+#   while pyright said that ` Type parameter "_R@RecordPatch" is invariant, but "UserRecord" is not the same as "Record[int]"`
+class Record(Model[_PT], abc.ABC, typing.Generic[_PT, _R]):
     # XXX: For variadic parameters, consider using an Query class
     #   Via `cls, *args: typing.Any, **kwargs: typing.Any`, pylint will argue:
     #     Number of parameters was 3 in 'Record.from_sql' and is now 5 in overriding 'UserRecord.from_sql' method (arguments-differ)
@@ -175,7 +306,31 @@ class Record(Model[_PT], abc.ABC, typing.Generic[_M, _PT]):
 
     @classmethod
     @abc.abstractmethod
-    def _patch_type(cls) -> type[RecordPatch[_M, _PT]]: ...
+    def _patch_type(cls) -> type[RecordPatch[_R, _PT]]: ...
+
+    @classmethod
+    def _from_dict_row_item(
+        cls, data: dict[str, mysql.connector.types.RowItemType]
+    ) -> typing.Self:
+        d: dict[str, Unchanged[MySQLConvertibleTypeExt]] = {
+            k: Unchanged(v if not isinstance(v, set) else CommaFreeStrSet(v))
+            for (k, v) in data.items()
+        }
+
+        record = cls._patch_type()(**d)
+
+        for key, val in _iter_fields(record):
+            match val:
+                case Unchanged(_):
+                    pass
+                case Omitted():
+                    raise RuntimeError(
+                        f"SQL is not return all fields, such as the field `{key}`"
+                    )
+                case _:
+                    typing_extensions.assert_never(val)
+
+        return cls(**{k: v.value for k, v in _iter_fields(record)})
 
     @classmethod
     def _from_sql(
@@ -199,25 +354,7 @@ class Record(Model[_PT], abc.ABC, typing.Generic[_M, _PT]):
         if data is None:
             return None
 
-        d: dict[str, Set[MySQLConvertibleTypeExt]] = {
-            k: Set(v if not isinstance(v, set) else CommaFreeStrSet(v))
-            for (k, v) in data.items()
-        }
-
-        record = cls._patch_type()(**d)
-
-        for key, val in _iter_fields(record):
-            match val:
-                case Set(_):
-                    pass
-                case Omitted():
-                    raise RuntimeError(
-                        f"SQL is not return all fields, such as the field `{key}`"
-                    )
-                case _:
-                    typing_extensions.assert_never(val)
-
-        return cls(**{k: v.value for k, v in _iter_fields(record)})
+        return cls._from_dict_row_item(data)
 
     @classmethod
     @abc.abstractmethod
@@ -231,7 +368,39 @@ class Record(Model[_PT], abc.ABC, typing.Generic[_M, _PT]):
         lock_for_update: bool = True,
     ) -> typing.Self | None: ...
 
-    def to_patch(self) -> RecordPatch[_M, _PT]:
+    @classmethod
+    def _from_sql_or_insert(
+        cls,
+        connection: mysql.connector.connection_cext.CMySQLConnection,
+        cursor: mysql.connector.cursor_cext.CMySQLCursor,
+        primary_key_value: _PT,
+        *,
+        lock_for_update: bool,
+    ) -> _R | typing.Self:
+        record = cls.from_sql(connection, cursor, primary_key_value)
+        if record is not None:
+            return record
+        patch = cls._patch_type().new_omitted(primary_key_value)
+        r = patch.insert_to_sql(
+            connection, cursor, lock_result_for_update=lock_for_update
+        )
+        assert r is not None
+        result, _status = r
+        return result
+
+    @classmethod
+    @abc.abstractmethod
+    def from_sql_or_insert(
+        cls,
+        connection: mysql.connector.connection_cext.CMySQLConnection,
+        cursor: mysql.connector.cursor_cext.CMySQLCursor,
+        primary_key_value: _PT,
+        /,
+        *,
+        lock_for_update: bool,
+    ) -> typing.Self: ...
+
+    def to_patch(self) -> RecordPatch[_R, _PT]:
         # XXX: ChatGPT think this usage of asdict (deepcopy) may be unneccessary cost, but I think it may break mutable container in UserRecord...maybe(?)
         d: dict[str, Unchanged[typing.Any]] = {
             k: Unchanged(v) for k, v in dataclasses.asdict(self).items()
@@ -240,15 +409,26 @@ class Record(Model[_PT], abc.ABC, typing.Generic[_M, _PT]):
 
 
 @dataclasses.dataclass
-class RecordPatch(abc.ABC, typing.Generic[_M, _PT]):
+class RecordPatch(abc.ABC, typing.Generic[_R, _PT]):
     # Note: "ClassVar" type cannot include type variables
     # _record_type: typing.ClassVar[type[Record[_M]]]
 
     @classmethod
     @abc.abstractmethod
-    def _record_type(cls) -> type[Record[_M, _PT]]: ...
+    def _record_type(cls) -> type[_R]: ...
 
-    def upsert_to_sql(self, cursor: mysql.connector.cursor_cext.CMySQLCursor) -> None:
+    @classmethod
+    @abc.abstractmethod
+    def new_omitted(cls, primary_key_value: _PT, /) -> typing.Self: ...
+
+    def _insert_to_sql(
+        self,
+        connection: mysql.connector.connection_cext.CMySQLConnection,
+        cursor: mysql.connector.cursor_cext.CMySQLCursor,
+        *,
+        or_update: bool,
+        lock_result_for_update: bool,
+    ) -> tuple[_R, UpsertOneStatus] | None:
         rt = self._record_type()
         table_name = (
             rt._table_name  # pyright: ignore[reportPrivateUsage] # pylint: disable=protected-access
@@ -268,13 +448,51 @@ class RecordPatch(abc.ABC, typing.Generic[_M, _PT]):
             if isinstance(val, Set):
                 to_upsert[key] = Set(cog.core.sql_type_ext.ext_to_orig(val.value))
         if not to_upsert:
-            return
-        upsert(
+            return None
+        insert_or_upsert = upsert if or_update else insert
+        result, status = insert_or_upsert(
+            connection,
             cursor,
             table_name,
             primary_key,
             primary_key_value.value,
             to_upsert,
+            lock_result_for_update=lock_result_for_update,
+        )
+        return (
+            self._record_type()._from_dict_row_item(  # pyright: ignore[reportPrivateUsage] # pylint: disable=protected-access
+                result
+            ),
+            status,
+        )
+
+    def insert_to_sql(
+        self,
+        connection: mysql.connector.connection_cext.CMySQLConnection,
+        cursor: mysql.connector.cursor_cext.CMySQLCursor,
+        *,
+        lock_result_for_update: bool,
+    ) -> tuple[_R, UpsertOneStatus] | None:
+        return self._insert_to_sql(
+            connection,
+            cursor,
+            or_update=False,
+            lock_result_for_update=lock_result_for_update,
+        )
+
+    def upsert_to_sql(
+        self,
+        connection: mysql.connector.connection_cext.CMySQLConnection,
+        cursor: mysql.connector.cursor_cext.CMySQLCursor,
+        *,
+        # XXX: Is the default value reasonable?
+        lock_result_for_update: bool = False,
+    ) -> tuple[_R, UpsertOneStatus] | None:
+        return self._insert_to_sql(
+            connection,
+            cursor,
+            or_update=True,
+            lock_result_for_update=lock_result_for_update,
         )
 
 
@@ -310,7 +528,7 @@ class UserModel(Model[int]):
 # A frozen class cannot inherit from a class that is not frozen
 @typing.final
 @dataclasses.dataclass(frozen=True)
-class UserRecord(UserModel, Record[UserModel, int]):
+class UserRecord(UserModel, Record[int, "UserRecord"]):
     @classmethod
     @typing_extensions.override
     def from_sql(
@@ -321,8 +539,23 @@ class UserRecord(UserModel, Record[UserModel, int]):
         /,
         *,
         lock_for_update: bool = True,
-    ):
+    ) -> UserRecord | None:
         return cls._from_sql(connection, cursor, uid, lock_for_update=lock_for_update)
+
+    @classmethod
+    @typing_extensions.override
+    def from_sql_or_insert(
+        cls,
+        connection: mysql.connector.connection_cext.CMySQLConnection,
+        cursor: mysql.connector.cursor_cext.CMySQLCursor,
+        uid: int,
+        /,
+        *,
+        lock_for_update: bool = True,
+    ) -> UserRecord:
+        return cls._from_sql_or_insert(
+            connection, cursor, uid, lock_for_update=lock_for_update
+        )
 
     @classmethod
     @typing_extensions.override
@@ -332,7 +565,7 @@ class UserRecord(UserModel, Record[UserModel, int]):
 
 @typing.final
 @dataclasses.dataclass
-class UserRecordPatch(RecordPatch[UserModel, int]):
+class UserRecordPatch(RecordPatch[UserRecord, int]):
     # pylint: disable=invalid-name, too-many-instance-attributes
     # TODO: `UserRecord` and `UserRecordPatch` should have the same field names but different types;
     #   consider consolidating them.
@@ -354,6 +587,11 @@ class UserRecordPatch(RecordPatch[UserModel, int]):
     )
     today_comments: ActiveValueExt[int] = dataclasses.field(default_factory=Omitted)
     admkey: ActiveValueExt[str | None] = dataclasses.field(default_factory=Omitted)
+
+    @classmethod
+    @typing_extensions.override
+    def new_omitted(cls, uid: int, /) -> typing.Self:
+        return cls(Set(uid))
 
     @classmethod
     @typing_extensions.override
