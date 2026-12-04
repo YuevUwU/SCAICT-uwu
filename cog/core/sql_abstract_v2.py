@@ -50,52 +50,54 @@ __all__ = [
 ]
 
 
-@typing.overload
+@dataclasses.dataclass(frozen=True)
+class QueryParam:
+    cursor: mysql.connector.cursor_cext.CMySQLCursor
+    table: str
+    prim_name: str
+    prim_value: MySQLConvertiblePrimaryType
+
+
+@dataclasses.dataclass(frozen=True)
+class QueryParamWithConnection:
+    connection: mysql.connector.connection_cext.CMySQLConnection
+    other: QueryParam
+    lock_for_update: bool
+
+    @classmethod
+    def new(
+        cls,
+        connection: mysql.connector.connection_cext.CMySQLConnection,
+        cursor: mysql.connector.cursor_cext.CMySQLCursor,
+        table: str,
+        prim_name: str,
+        prim_value: MySQLConvertiblePrimaryType,
+        *,
+        lock_for_update: bool,
+    ) -> typing.Self:
+        return cls(
+            connection,
+            QueryParam(cursor, table, prim_name, prim_value),
+            lock_for_update,
+        )
+
+
 def fetch_exactly_one_by_primary_key(
-    # XXX: if you really send, I don't care
-    connection: None | mysql.connector.connection_cext.CMySQLConnection,
-    cursor: mysql.connector.cursor_cext.CMySQLCursor,
-    table: str,
-    prim_name: str,
-    prim_value: MySQLConvertiblePrimaryType,
-    *,
-    lock_for_update: typing.Literal[False],
-) -> dict[str, mysql.connector.types.RowItemType] | None: ...
-
-
-@typing.overload
-def fetch_exactly_one_by_primary_key(
-    connection: mysql.connector.connection_cext.CMySQLConnection,
-    cursor: mysql.connector.cursor_cext.CMySQLCursor,
-    table: str,
-    prim_name: str,
-    prim_value: MySQLConvertiblePrimaryType,
-    *,
-    lock_for_update: typing.Literal[True],
-) -> dict[str, mysql.connector.types.RowItemType] | None: ...
-
-
-def fetch_exactly_one_by_primary_key(
-    # XXX: Consider redesigning autocommit verification or not
-    #   This will pollute all its user, and there may be other scenerio will break the guarantee.
-    connection: mysql.connector.connection_cext.CMySQLConnection | None,
-    cursor: mysql.connector.cursor_cext.CMySQLCursor,
-    table: str,
-    prim_name: str,
-    prim_value: MySQLConvertiblePrimaryType,
-    *,
-    lock_for_update: bool,
+    param: QueryParam | QueryParamWithConnection,
 ) -> dict[str, mysql.connector.types.RowItemType] | None:
-    query = f"SELECT * FROM `{table}` WHERE `{prim_name}` = %s"
-    if lock_for_update:
-        if connection is None:
-            raise TypeError("connection is required when lock_for_update is True")
-        if connection.autocommit:
+    if isinstance(param, QueryParamWithConnection):
+        p = param.other
+    else:
+        p = param
+    query = f"SELECT * FROM `{p.table}` WHERE `{p.prim_name}` = %s"
+    if isinstance(param, QueryParamWithConnection) and param.lock_for_update:
+        if param.connection.autocommit:
             raise RuntimeError(
                 "When autocommit is enabled, it may not guarantee that row lock can prevent most of race condition"
             )
         query += " FOR UPDATE"
-    cursor.execute(query, (prim_value,))
+    cursor = p.cursor
+    cursor.execute(query, (p.prim_value,))
 
     # CMySQLCursor 預設是非 buffered cursor。fetchmany(2) 只讀取兩筆，不保證已經消耗完整個結果集。
     # 假如查詢意外返回三筆以上資料，程式直接丟出例外後，cursor 可能仍有未讀結果。後續重用同一個 cursor 時，可能遇到 MySQL Connector 的 Unread result found。
@@ -143,23 +145,18 @@ class UpsertOneStatus(enum.Enum):
 
 
 def _insert(
-    # XXX: Lazy to write overload
-    connection: mysql.connector.connection_cext.CMySQLConnection,
-    cursor: mysql.connector.cursor_cext.CMySQLCursor,
-    table: str,
-    prim_name: str,
-    prim_value: MySQLConvertiblePrimaryType,
+    param: QueryParamWithConnection,
     col_kv: dict[str, Set[mysql.connector.types.MySQLConvertibleType]],
     *,
-    lock_result_for_update: bool,
     or_update: bool,
 ) -> tuple[dict[str, mysql.connector.types.RowItemType], UpsertOneStatus]:
+    p = param.other
     col_kv = dict(col_kv)  # we will pop it
-    if prim_name in col_kv and col_kv.pop(prim_name).value != prim_value:
+    if p.prim_name in col_kv and col_kv.pop(p.prim_name).value != p.prim_value:
         raise ValueError("Provided a primary key and value twice, with ambiguity")
     if not col_kv:
         raise ValueError(
-            f"What to update if no non-primary field is provided (Primary: {prim_name!r}={prim_value!r})"
+            f"What to update if no non-primary field is provided (Primary: {p.prim_name!r}={p.prim_value!r})"
         )
     # XXX: Actually we may able to use .keys() and .values() in 3.7+
     items = [(k, v.value) for (k, v) in col_kv.items()]
@@ -169,7 +166,7 @@ def _insert(
     keys_s = ",".join(f"`{k}`" for k in keys)
     # XXX: What if identifier itself have backtick?
     sql = f"""
-    INSERT INTO `{table}` (`{prim_name}`, {keys_s})
+    INSERT INTO `{p.table}` (`{p.prim_name}`, {keys_s})
     VALUES ({",".join(["%s"] * (1 + len(vals)))})
     """
     if or_update:
@@ -178,18 +175,11 @@ def _insert(
         #   Required to evaluate some unexpected traps
         upd_s = ",".join(f"{k}=%s" for k, _ in items)
         sql += f"ON DUPLICATE KEY UPDATE {upd_s}"
-    cursor.execute(sql, (prim_value,) + vals + vals)
+    p.cursor.execute(sql, (p.prim_value,) + vals + vals)
 
-    status = UpsertOneStatus.from_affected_rows(connection, cursor)
+    status = UpsertOneStatus.from_affected_rows(param.connection, p.cursor)
 
-    result = fetch_exactly_one_by_primary_key(
-        connection,
-        cursor,
-        table,
-        prim_name,
-        prim_value,
-        lock_for_update=lock_result_for_update,
-    )
+    result = fetch_exactly_one_by_primary_key(param)
 
     assert result is not None
 
@@ -197,23 +187,12 @@ def _insert(
 
 
 def insert(
-    connection: mysql.connector.connection_cext.CMySQLConnection,
-    cursor: mysql.connector.cursor_cext.CMySQLCursor,
-    table: str,
-    prim_name: str,
-    prim_value: MySQLConvertiblePrimaryType,
+    param: QueryParamWithConnection,
     col_kv: dict[str, Set[mysql.connector.types.MySQLConvertibleType]],
-    *,
-    lock_result_for_update: bool,
 ) -> tuple[dict[str, mysql.connector.types.RowItemType], UpsertOneStatus]:
     result, status = _insert(
-        connection,
-        cursor,
-        table,
-        prim_name,
-        prim_value,
+        param,
         col_kv,
-        lock_result_for_update=lock_result_for_update,
         or_update=False,
     )
     assert status is not UpsertOneStatus.UPDATED
@@ -222,23 +201,12 @@ def insert(
 
 # Equivalent to cog.core.sql.write
 def upsert(
-    connection: mysql.connector.connection_cext.CMySQLConnection,
-    cursor: mysql.connector.cursor_cext.CMySQLCursor,
-    table: str,
-    prim_name: str,
-    prim_value: MySQLConvertiblePrimaryType,
+    param: QueryParamWithConnection,
     col_kv: dict[str, Set[mysql.connector.types.MySQLConvertibleType]],
-    *,
-    lock_result_for_update: bool,
 ) -> tuple[dict[str, mysql.connector.types.RowItemType], UpsertOneStatus]:
     return _insert(
-        connection,
-        cursor,
-        table,
-        prim_name,
-        prim_value,
+        param,
         col_kv,
-        lock_result_for_update=lock_result_for_update,
         or_update=True,
     )
 
@@ -335,20 +303,22 @@ class Record(Model[_PT], abc.ABC, typing.Generic[_PT, _R]):
     @classmethod
     def _from_sql(
         cls,
+        # XXX: Lazy to deal with this
         connection: mysql.connector.connection_cext.CMySQLConnection,
         cursor: mysql.connector.cursor_cext.CMySQLCursor,
         primary_key_value: _PT,
         *,
         lock_for_update: bool,
     ) -> typing.Self | None:
-
         data = fetch_exactly_one_by_primary_key(
-            connection,
-            cursor,
-            cls._table_name,
-            cls._primary_key,
-            cog.core.sql_type_ext.ext_to_orig(primary_key_value),
-            lock_for_update=lock_for_update,
+            QueryParamWithConnection.new(
+                connection,
+                cursor,
+                cls._table_name,
+                cls._primary_key,
+                cog.core.sql_type_ext.ext_to_orig(primary_key_value),
+                lock_for_update=lock_for_update,
+            )
         )
 
         if data is None:
@@ -451,13 +421,15 @@ class RecordPatch(abc.ABC, typing.Generic[_R, _PT]):
             return None
         insert_or_upsert = upsert if or_update else insert
         result, status = insert_or_upsert(
-            connection,
-            cursor,
-            table_name,
-            primary_key,
-            primary_key_value.value,
+            QueryParamWithConnection.new(
+                connection,
+                cursor,
+                table_name,
+                primary_key,
+                primary_key_value.value,
+                lock_for_update=lock_result_for_update,
+            ),
             to_upsert,
-            lock_result_for_update=lock_result_for_update,
         )
         return (
             self._record_type()._from_dict_row_item(  # pyright: ignore[reportPrivateUsage] # pylint: disable=protected-access
