@@ -237,17 +237,17 @@ def _iter_fields(
     )
 
 
-_PT = typing.TypeVar("_PT", bound=MySQLConvertiblePrimaryTypeExt)
+_PK = typing.TypeVar("_PK", bound=MySQLConvertiblePrimaryTypeExt)
 
 
 @dataclasses.dataclass(frozen=True)
 @typing.runtime_checkable
-class Model(typing.Protocol[_PT]):
+class Model(typing.Protocol[_PK]):
     _table_name: typing.ClassVar[str]
     # XXX: These tables have no real primary_key: ctf_history, game
     _primary_key: typing.ClassVar[str]
 
-    def _primary_key_value(self) -> _PT: ...
+    def _primary_key_value(self) -> _PK: ...
 
 
 # Ruff(F821) / Runtime: Undefined name `Record`
@@ -265,7 +265,7 @@ _R = typing.TypeVar("_R", bound="Record[typing.Any, typing.Any]")
 #   Sometimes, typing.Self can't represent it,
 #   which will happens in implementation of _patch_type,
 #   while pyright said that ` Type parameter "_R@RecordPatch" is invariant, but "UserRecord" is not the same as "Record[int]"`
-class Record(Model[_PT], abc.ABC, typing.Generic[_PT, _R]):
+class Record(Model[_PK], abc.ABC, typing.Generic[_PK, _R]):
     # XXX: For variadic parameters, consider using an Query class
     #   Via `cls, *args: typing.Any, **kwargs: typing.Any`, pylint will argue:
     #     Number of parameters was 3 in 'Record.from_sql' and is now 5 in overriding 'UserRecord.from_sql' method (arguments-differ)
@@ -274,7 +274,7 @@ class Record(Model[_PT], abc.ABC, typing.Generic[_PT, _R]):
 
     @classmethod
     @abc.abstractmethod
-    def _patch_type(cls) -> type[RecordPatch[_R, _PT]]: ...
+    def _patch_type(cls) -> type[RecordPatch[_R, _PK]]: ...
 
     @classmethod
     def _from_dict_row_item(
@@ -306,7 +306,7 @@ class Record(Model[_PT], abc.ABC, typing.Generic[_PT, _R]):
         # XXX: Lazy to deal with this
         connection: mysql.connector.connection_cext.CMySQLConnection,
         cursor: mysql.connector.cursor_cext.CMySQLCursor,
-        primary_key_value: _PT,
+        primary_key_value: _PK,
         *,
         lock_for_update: bool,
     ) -> typing.Self | None:
@@ -332,7 +332,7 @@ class Record(Model[_PT], abc.ABC, typing.Generic[_PT, _R]):
         cls,
         connection: mysql.connector.connection_cext.CMySQLConnection,
         cursor: mysql.connector.cursor_cext.CMySQLCursor,
-        primary_key_value: _PT,
+        primary_key_value: _PK,
         /,
         *,
         lock_for_update: bool = True,
@@ -343,7 +343,7 @@ class Record(Model[_PT], abc.ABC, typing.Generic[_PT, _R]):
         cls,
         connection: mysql.connector.connection_cext.CMySQLConnection,
         cursor: mysql.connector.cursor_cext.CMySQLCursor,
-        primary_key_value: _PT,
+        primary_key_value: _PK,
         *,
         lock_for_update: bool,
     ) -> _R | typing.Self:
@@ -364,13 +364,13 @@ class Record(Model[_PT], abc.ABC, typing.Generic[_PT, _R]):
         cls,
         connection: mysql.connector.connection_cext.CMySQLConnection,
         cursor: mysql.connector.cursor_cext.CMySQLCursor,
-        primary_key_value: _PT,
+        primary_key_value: _PK,
         /,
         *,
         lock_for_update: bool,
     ) -> typing.Self: ...
 
-    def to_patch(self) -> RecordPatch[_R, _PT]:
+    def to_patch(self) -> RecordPatch[_R, _PK]:
         # XXX: ChatGPT think this usage of asdict (deepcopy) may be unneccessary cost, but I think it may break mutable container in UserRecord...maybe(?)
         d: dict[str, Unchanged[typing.Any]] = {
             k: Unchanged(v) for k, v in dataclasses.asdict(self).items()
@@ -379,7 +379,7 @@ class Record(Model[_PT], abc.ABC, typing.Generic[_PT, _R]):
 
 
 @dataclasses.dataclass
-class RecordPatch(abc.ABC, typing.Generic[_R, _PT]):
+class RecordPatch(abc.ABC, typing.Generic[_R, _PK]):
     # Note: "ClassVar" type cannot include type variables
     # _record_type: typing.ClassVar[type[Record[_M]]]
 
@@ -389,7 +389,7 @@ class RecordPatch(abc.ABC, typing.Generic[_R, _PT]):
 
     @classmethod
     @abc.abstractmethod
-    def new_omitted(cls, primary_key_value: _PT, /) -> typing.Self: ...
+    def new_omitted(cls, primary_key_value: _PK, /) -> typing.Self: ...
 
     def _insert_to_sql(
         self,
@@ -406,7 +406,7 @@ class RecordPatch(abc.ABC, typing.Generic[_R, _PT]):
         primary_key = (
             rt._primary_key  # pyright: ignore[reportPrivateUsage] # pylint: disable=protected-access
         )
-        primary_key_value_ext: ActivePrimaryValueExt[_PT] = getattr(self, primary_key)
+        primary_key_value_ext: ActivePrimaryValueExt[_PK] = getattr(self, primary_key)
         primary_key_value: ActivePrimaryValue[MySQLConvertiblePrimaryType] = (
             cog.core.sql_active_value.ext_to_orig(primary_key_value_ext)
         )
