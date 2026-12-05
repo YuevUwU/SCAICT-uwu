@@ -10,21 +10,18 @@ import typing
 # Third-party imports
 import discord
 import discord.ext.commands
-import discord.user
-import mysql.connector.abstracts
+import mysql.connector.cursor_cext
 
 # Local imports
 import cog.core.downtime
 import cog.core.sql
-import cog.core.sql_abstract
+import cog.core.sql_abstract_v2
+from cog.core.sql_active_value import Set
 
 
-def get_channels() -> typing.Any:
+def get_channels() -> dict[str, int]:
     """
     取得特殊用途頻道的清單，這裡會用來判斷是否在簽到頻道簽到，否則不予受理
-
-    Returns:
-        typing.Any:
     """
 
     with open(
@@ -33,13 +30,18 @@ def get_channels() -> typing.Any:
         return json.load(file)["SCAICT-alpha"]["channel"]
 
 
+@typing.final
 class Charge(discord.ext.commands.Cog):
-    def __init__(self, bot: discord.Bot) -> None:
+    class HasId(typing.Protocol):
+        id: int
+
+    def __init__(  # pyright: ignore[reportMissingSuperCall] # In official example, no super() call found.
+        self, bot: discord.Bot
+    ) -> None:
         """
         Parameters:
             bot (discord.Bot):
         """
-
         self.bot = bot
 
     async def restore_downtime_point(self) -> None:
@@ -67,8 +69,7 @@ class Charge(discord.ext.commands.Cog):
 
         # TODO: cache the last_charged date
         # cached_change: UserDict = UserDict()
-        with cog.core.sql.mysql_connection() as c:
-            connection, cursor = c
+        with cog.core.sql.mysql_connection() as (connection, cursor):
             assert (
                 connection.autocommit is False
             ), "Unsafe operation at restoring downtime point due to commit automatically."
@@ -82,7 +83,7 @@ class Charge(discord.ext.commands.Cog):
                 if author.id == self.bot.user.id:
                     continue
 
-                last_charge = self.get_last_charged(author, cursor)
+                last_charge = self.get_last_charged(author, connection, cursor)
                 already_charged = created_time.date() == last_charge.date()
 
                 if already_charged:
@@ -92,26 +93,36 @@ class Charge(discord.ext.commands.Cog):
                     message.created_at in downtime
                     for downtime in unprocessed_downtime_list
                 ):
-                    user_data = cog.core.sql_abstract.UserRecord.from_sql(
-                        author.id
-                    ) or cog.core.sql_abstract.UserRecord.default(author.id)
+                    record = cog.core.sql_abstract_v2.UserRecord.from_sql_or_insert(
+                        connection, cursor, author.id
+                    )
 
-                    delta_record = self.reward(
+                    patch = self.reward(
                         author,
                         last_charge,
                         created_time,
-                        user_data.charge_combo,
-                        user_data.point,
-                        user_data.ticket,
+                        record.charge_combo,
+                        record.point,
+                        record.ticket,
                         cursor,
                         is_forgivable=True,
                     )
 
+                    patch_ret = patch.upsert_to_sql(connection, cursor)
+                    del patch
+                    assert patch_ret is not None
+                    new_record, _ = patch_ret
+
+                    # TODO: See reward()
+                    print(
+                        f"{author.id},{author} Get {new_record.point - record.point} point and {new_record.ticket - record.ticket} by daily_charge {datetime.datetime.now()}"
+                    )
+
                     # TODO: send the message together, or there may have problem about send but not modify
                     embed = self.embed_successful(
-                        delta_record.point, delta_record.charge_combo, author
+                        new_record.point, new_record.charge_combo, author
                     )
-                    await message.reply(embed=embed, silent=True)
+                    _ = await message.reply(embed=embed, silent=True)
 
                     connection.commit()
             # end loop
@@ -124,52 +135,28 @@ class Charge(discord.ext.commands.Cog):
         # commit and close the connection
 
     def embed_channel_error(self) -> discord.Embed:
-        """
-        Returns:
-            discord.Embed:
-        """
-
-        embed = discord.Embed(color=0xFF0000)
-        embed.set_thumbnail(url="https://http.cat/images/404.jpg")
-        embed.add_field(name="這裡似乎沒有打雷…", value="  ⛱️", inline=False)
-        embed.add_field(name="到「每日充電」頻道試試吧！", value="", inline=False)
-
-        return embed
+        return (
+            discord.Embed(color=0xFF0000)
+            .set_thumbnail(url="https://http.cat/images/404.jpg")
+            .add_field(name="這裡似乎沒有打雷…", value="  ⛱️", inline=False)
+            .add_field(name="到「每日充電」頻道試試吧！", value="", inline=False)
+        )
 
     def embed_already_charged(
         self, user: discord.User | discord.Member
     ) -> discord.Embed:
-        """
-        Parameters:
-            user (discord.User | discord.Member):
-
-        Returns:
-            discord.Embed:
-        """
-
         embed = discord.Embed(color=0xFF0000)
 
         if user.avatar is not None:  # 預設頭像沒有這個
-            embed.set_thumbnail(url=str(user.avatar))
-            embed.add_field(
+            _ = embed.set_thumbnail(url=str(user.avatar)).add_field(
                 name="您夠電了，明天再來!", value="⚡⚡⚡🛐🛐🛐", inline=False
             )
 
         return embed
 
     def embed_successful(
-        self, point, combo, user: discord.User | discord.Member
+        self, point: int, combo: int, user: discord.User | discord.Member
     ) -> discord.Embed:
-        """
-        Parameters:
-            point:
-            combo:
-            user (discord.User | discord.Member):
-
-        Returns:
-            discord.Embed:
-        """
-
         # 讀表符ID
         with open(
             f"{os.getcwd()}/DataBase/server.config.json", "r", encoding="utf-8"
@@ -183,19 +170,23 @@ class Charge(discord.ext.commands.Cog):
         )
 
         if user.avatar is not None:  # 預設頭像沒有這個
-            embed.set_thumbnail(url=str(user.avatar))
+            _ = embed.set_thumbnail(url=str(user.avatar))
 
-        embed.add_field(
-            name="",
-            value=f":battery:+5{stickers['zap']}= " + str(point) + f"{stickers['zap']}",
-            inline=False,
+        _ = (
+            embed.add_field(
+                name="",
+                value=f":battery:+5{stickers['zap']}= "
+                + str(point)
+                + f"{stickers['zap']}",
+                inline=False,
+            )
+            .add_field(
+                name="連續登入獎勵: " + str(combo) + "/" + str(combo + 7 - combo % 7),
+                value="\n",
+                inline=False,
+            )
+            .set_footer(text=f"{user.name}充電成功！")
         )
-        embed.add_field(
-            name="連續登入獎勵: " + str(combo) + "/" + str(combo + 7 - combo % 7),
-            value="\n",
-            inline=False,
-        )
-        embed.set_footer(text=f"{user.name}充電成功！")
 
         return embed
 
@@ -266,57 +257,19 @@ class Charge(discord.ext.commands.Cog):
     @staticmethod
     # pylint: disable-next = too-many-positional-arguments
     def reward(
-        user_or_uid: discord.user._UserTag | int,
+        user: Charge.HasId,
         last_charge: datetime.datetime,
         executed_at: datetime.datetime,
         orig_combo: int,
         orig_point: int,
         orig_ticket: int,
-        cursor: mysql.connector.abstracts.MySQLCursorAbstract | None = None,
+        cursor: mysql.connector.cursor_cext.CMySQLCursor | None = None,
         is_forgivable: bool = False,
         testing: bool = False,
-    ) -> cog.core.sql_abstract.UserRecord:
-        """
-        Parameters:
-            user_or_uid (discord.user._UserTag | int):
-            last_charge (datetime.datetime):
-            executed_at (datetime.datetime):
-            orig_combo (int):
-            orig_point (int):
-            orig_ticket (int):
-            cursor (mysql.connector.abstracts.MySQLCursorAbstract | None):
-            is_forgivable (bool):
-            testing (bool):
+    ) -> cog.core.sql_abstract_v2.UserRecordPatch:
+        uid = user.id
 
-        Returns:
-            cog.core.sql_abstract.UserRecord:
-
-        Raises:
-            ValueError:
-        """
-
-        if testing:
-            if not isinstance(user_or_uid, int):
-                raise ValueError("You should give a UID during test.")
-
-            uid = user_or_uid
-
-            # TODO: emulate cursor
-            if cursor is not None:
-                raise ValueError("Database should not be changed during test.")
-        else:
-            # pylint: disable-next = protected-access
-            if not isinstance(user_or_uid, discord.user._UserTag):
-                raise ValueError(
-                    "You should give a User or Member object, or other object inherit _UserTag, to get id."
-                )
-
-            uid = user_or_uid.id
-
-            if cursor is None:
-                raise ValueError("You should give a cursor for writing data to sql.")
-
-        delta_record = cog.core.sql_abstract.UserRecord(uid)
+        patch = cog.core.sql_abstract_v2.UserRecordPatch.new_omitted(uid)
 
         combo = (
             1
@@ -329,110 +282,94 @@ class Charge(discord.ext.commands.Cog):
 
         if combo % 7 == 0:
             ticket += 4
-            delta_record.ticket = ticket
+            patch.ticket = Set(ticket)
 
-            # refactor with UserRecord.to_sql
-            if not testing:
-                cog.core.sql.write(uid, "ticket", ticket, cursor)
+        patch.last_charge = Set(executed_at)
+        patch.charge_combo = Set(combo)
+        patch.point = Set(point)
 
-        delta_record.last_charge = executed_at
-        delta_record.charge_combo = combo
-        delta_record.point = point
-
-        if not testing:
-            cog.core.sql.write(uid, "last_charge", executed_at, cursor)
-            cog.core.sql.write(uid, "charge_combo", combo, cursor)
-            cog.core.sql.write(uid, "point", point, cursor)
-
-        # 紀錄log
-        # TODO: record both executed time and datetime.now() after logger is implemented
-        # pylint: disable-next = line-too-long
-        if not testing:
-            user = user_or_uid
-            print(f"{uid},{user} Get 5 point by daily_charge {datetime.datetime.now()}")
-
-        return delta_record
+        return patch
 
     # TODO: inherit a MySQLCursorAbstract to add method about these or consider to add self.cursor
     def get_last_charged(
         self,
-        user: discord.User | discord.Member,
-        cursor: mysql.connector.abstracts.MySQLCursorAbstract | typing.Any,
+        user: Charge.HasId,
+        connection: mysql.connector.connection_cext.CMySQLConnection,
+        cursor: mysql.connector.cursor_cext.CMySQLCursor,
     ) -> datetime.datetime:
-        """
-        Parameters:
-            user (discord.User | discord.Member):
-            cursor (mysql.connector.abstracts.MySQLCursorAbstract | typing.Any):
-
-        Returns:
-            datetime.datetime:
-        """
-
-        last_charge = cog.core.sql.read(
-            user.id, "last_charge", cursor
-        )  # SQL回傳型態：<class 'datetime.date'>
+        last_charge = cog.core.sql_abstract_v2.UserRecord.from_sql_or_insert(
+            connection, cursor, user.id
+        ).last_charge  # SQL回傳型態：<class 'datetime.date'>
         # strptime轉型後：<class 'datetime.datetime'>
         last_charge = datetime.datetime.strptime(str(last_charge), "%Y-%m-%d %H:%M:%S")
 
         return last_charge
 
     @discord.slash_command(name="charge", description="每日充電")
-    async def charge(self, interaction) -> None:
-        """
-        Parameters:
-            interaction:
-        """
-
-        interaction = typing.cast(discord.Interaction, interaction)
-
+    async def charge(self, interaction: discord.Interaction) -> None:
         assert (
-            interaction.user
+            interaction.user is not None
         ), "Interaction may be in PING interactions, so that interaction.user is invalid."
-        assert interaction.channel, "There are no channel returned from interation."
+        assert (
+            interaction.channel is not None
+        ), "There are no channel returned from interation."
 
-        # TODO: Use UserRecord or its extension to manage user data uniformly
         if interaction.channel.id != get_channels()["everyDayCharge"]:
             embed = self.embed_channel_error()
             # 其他文案：這裡似乎離無線充電座太遠了，到「每日充電」頻道試試吧！ 待商議
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            _ = await interaction.response.send_message(embed=embed, ephemeral=True)
 
             # End connection instead of return
             return
 
-        with cog.core.sql.mysql_connection() as c:  # SQL 會話
-            _, cursor = c
+        with cog.core.sql.mysql_connection() as (connection, cursor):  # SQL 會話
             user = interaction.user
 
             # get now time and combo
             now = datetime.datetime.now().replace(microsecond=0)
 
-            last_charge = self.get_last_charged(user, cursor)
+            last_charge = self.get_last_charged(user, connection, cursor)
             already_charged = self.is_already_charged(last_charge, now)
 
             if already_charged:
                 embed = self.embed_already_charged(user)
-                await interaction.response.send_message(embed=embed, ephemeral=True)
+                _ = await interaction.response.send_message(embed=embed, ephemeral=True)
 
                 return
 
-            combo: int = cog.core.sql.read(
-                user.id, "charge_combo", cursor
-            )  # 連續登入 # pyright: ignore[reportAssignmentType]
-            point: int = cog.core.sql.read(
-                user.id, "point", cursor
-            )  # pyright: ignore[reportAssignmentType]
-            ticket: int = cog.core.sql.read(
-                user.id, "ticket", cursor
-            )  # pyright: ignore[reportAssignmentType]
-
             is_forgivable = self.is_forgivable(last_charge)
 
-            changed = self.reward(
-                user, last_charge, now, combo, point, ticket, cursor, is_forgivable
+            record = cog.core.sql_abstract_v2.UserRecord.from_sql_or_insert(
+                connection, cursor, user.id
             )
 
-            embed = self.embed_successful(changed.point, changed.charge_combo, user)
-            await interaction.response.send_message(embed=embed)
+            patch = self.reward(
+                user,
+                last_charge,
+                now,
+                record.charge_combo,
+                record.point,
+                record.ticket,
+                cursor,
+                is_forgivable,
+            )
+
+            patch_ret = patch.upsert_to_sql(connection, cursor)
+            del patch
+            assert patch_ret is not None
+            new_record, _ = patch_ret
+
+            # 紀錄log
+            # TODO: record both executed time and datetime.now() after logger is implemented
+            # pylint: disable-next = line-too-long
+            print(
+                f"{user.id},{user} Get {new_record.point - record.point} point and {new_record.ticket - record.ticket} by daily_charge {datetime.datetime.now()}"
+            )
+
+            embed = self.embed_successful(
+                new_record.point, new_record.charge_combo, user
+            )
+            _ = await interaction.response.send_message(embed=embed)
 
 
 def setup(bot: discord.Bot) -> None:

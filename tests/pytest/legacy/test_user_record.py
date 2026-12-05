@@ -9,7 +9,7 @@ import mysql.connector.errors
 
 # Local imports
 import cog.core.sql
-import cog.core.sql_abstract
+import cog.core.sql_abstract_v2
 
 YUEVUWU = 545234619729969152
 
@@ -25,7 +25,10 @@ except (RuntimeError, TypeError, mysql.connector.errors.Error):
 class TestFromSQL(unittest.TestCase):
     @unittest.skipIf(skip, "Failed to connect to database.")
     def test_yuevuwu_exist(self) -> None:
-        data = cog.core.sql_abstract.UserRecord.from_sql(YUEVUWU)
+        with cog.core.sql.mysql_connection() as (connection, cursor):
+            data = cog.core.sql_abstract_v2.UserRecord.from_sql(
+                connection, cursor, YUEVUWU
+            )
         self.assertIsNotNone(data)
         print(data)
 

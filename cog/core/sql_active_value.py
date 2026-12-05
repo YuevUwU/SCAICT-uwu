@@ -34,6 +34,8 @@ _V = typing.TypeVar("_V", bound=mysql.connector.types.MySQLConvertibleType)
 #     @dataclasses.dataclass(frozen=True)
 #     class Omitted: ...
 
+# May be better to use enum...
+
 # XXX: Temporarily not find more advantage about type safety to use invariant in Set and Unchanged
 #   We allowed user to input CommaFreeStrSet as str
 #   The decision is related to map_ext_to_orig()

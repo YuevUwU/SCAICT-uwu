@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 # Standard imports
+import dataclasses
 import datetime
 import random
 import unittest
 
 # Local imports
-import cog.core.sql_abstract
+import cog.core.sql_abstract_v2
 import cog.daily_charge
+from cog.core.sql_active_value import Set
 
 
 # TODO: specify downtime_list with argument
@@ -83,20 +85,25 @@ class TestIsCrossDay(unittest.TestCase):
                 )
 
 
+# TODO: Add cross day to test ticket attr
 class TestDailyChargeIntegrationTest(unittest.TestCase):
+    @dataclasses.dataclass
+    class UserMock(cog.daily_charge.Charge.HasId):
+        id: int
+
     @staticmethod
-    def _random_uid() -> int:
-        return random.randint(0, 1 << 64 - 1)
+    def _random_user() -> TestDailyChargeIntegrationTest.UserMock:
+        return TestDailyChargeIntegrationTest.UserMock(random.randint(0, 1 << 64 - 1))
 
     def test_last_charge_before_downtime(self) -> None:
-        uid = self._random_uid()
+        user = self._random_user()
         last_charge = datetime.datetime(2025, 3, 13, 9, 5, 0)
         charge_at = datetime.datetime(2025, 4, 12, 17, 26, 0)
         is_forgivable = cog.daily_charge.Charge.is_forgivable(last_charge)
         self.assertTrue(is_forgivable)
 
         delta = cog.daily_charge.Charge.reward(
-            user_or_uid=uid,
+            user=user,
             last_charge=last_charge,
             executed_at=charge_at,
             orig_combo=11,
@@ -105,23 +112,23 @@ class TestDailyChargeIntegrationTest(unittest.TestCase):
             is_forgivable=is_forgivable,
             testing=True,
         )
-        expected = cog.core.sql_abstract.UserRecord(
-            uid=uid,
-            charge_combo=12,
-            point=1450,
-            last_charge=charge_at,
+        expected = cog.core.sql_abstract_v2.UserRecordPatch(
+            uid=Set(user.id),
+            charge_combo=Set(12),
+            point=Set(1450),
+            last_charge=Set(charge_at),
         )
         self.assertEqual(delta, expected)
 
     def test_last_charge_before_downtime_lost_combo(self) -> None:
-        uid = self._random_uid()
+        user = self._random_user()
         last_charge = datetime.datetime(2025, 3, 12, 21, 15, 0)
         charge_at = datetime.datetime(2025, 4, 12, 20, 56, 0)
         is_forgivable = cog.daily_charge.Charge.is_forgivable(last_charge)
         self.assertFalse(is_forgivable)
 
         delta = cog.daily_charge.Charge.reward(
-            user_or_uid=uid,
+            user=user,
             last_charge=last_charge,
             executed_at=charge_at,
             orig_combo=24,
@@ -130,23 +137,23 @@ class TestDailyChargeIntegrationTest(unittest.TestCase):
             is_forgivable=is_forgivable,
             testing=True,
         )
-        expected = cog.core.sql_abstract.UserRecord(
-            uid=uid,
-            charge_combo=1,
-            point=2569,
-            last_charge=charge_at,
+        expected = cog.core.sql_abstract_v2.UserRecordPatch(
+            uid=Set(user.id),
+            charge_combo=Set(1),
+            point=Set(2569),
+            last_charge=Set(charge_at),
         )
         self.assertEqual(delta, expected)
 
     def test_last_charge_on_downtime_and_charge_in_next_day(self) -> None:
-        uid = self._random_uid()
+        user = self._random_user()
         last_charge = datetime.datetime(2025, 4, 12, 16, 27, 0)
         charge_at = datetime.datetime(2025, 4, 13, 2, 47, 0)
         is_forgivable = cog.daily_charge.Charge.is_forgivable(last_charge)
         self.assertFalse(is_forgivable)
 
         delta = cog.daily_charge.Charge.reward(
-            user_or_uid=uid,
+            user=user,
             last_charge=last_charge,
             executed_at=charge_at,
             orig_combo=2,
@@ -155,11 +162,11 @@ class TestDailyChargeIntegrationTest(unittest.TestCase):
             is_forgivable=is_forgivable,
             testing=True,
         )
-        expected = cog.core.sql_abstract.UserRecord(
-            uid=uid,
-            charge_combo=3,
-            point=2751,
-            last_charge=charge_at,
+        expected = cog.core.sql_abstract_v2.UserRecordPatch(
+            uid=Set(user.id),
+            charge_combo=Set(3),
+            point=Set(2751),
+            last_charge=Set(charge_at),
         )
         self.assertEqual(delta, expected)
 
