@@ -61,9 +61,11 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+	"basedpyright>=1.40.2",
 	"black==26.5.1",
 	"pylint==4.0.6",
 	"pytest==9.1.1",
+	"ruff>=0.17.6",
 ]
 
 [tool.uv]

@@ -97,17 +97,26 @@ MySQLConvertiblePrimaryType = (
 MySQLConvertiblePrimaryTypeExt = MySQLConvertiblePrimaryType | CommaFreeStrSet
 MySQLConvertibleTypeExt = mysql.connector.types.MySQLConvertibleType | CommaFreeStrSet
 
-
-@typing.overload
-def ext_to_orig(
-    ext: MySQLConvertiblePrimaryTypeExt,
-) -> MySQLConvertiblePrimaryType: ...
+_MP = typing.TypeVar("_MP", bound=MySQLConvertiblePrimaryType)
+_M = typing.TypeVar("_M", bound=mysql.connector.types.MySQLConvertibleType)
 
 
 @typing.overload
 def ext_to_orig(
-    ext: MySQLConvertibleTypeExt,
-) -> mysql.connector.types.MySQLConvertibleType: ...
+    ext: CommaFreeStrSet,
+) -> str: ...
+
+
+@typing.overload
+def ext_to_orig(
+    ext: _MP,
+) -> _MP: ...
+
+
+@typing.overload
+def ext_to_orig(
+    ext: _M,
+) -> _M: ...
 
 
 def ext_to_orig(

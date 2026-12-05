@@ -19,9 +19,6 @@ import mysql.connector.cursor_cext
 import mysql.connector.types
 import typing_extensions
 
-import cog.core.sql_active_value
-import cog.core.sql_type_ext
-
 # After weighing convenience against potential namespace pollution, consider re-exporting them via `__all__`
 from cog.core.sql_active_value import (
     ActivePrimaryValue,
@@ -30,12 +27,14 @@ from cog.core.sql_active_value import (
     Omitted,
     Set,
     Unchanged,
+    map_ext_to_orig,
 )
 from cog.core.sql_type_ext import (
     CommaFreeStrSet,
     MySQLConvertiblePrimaryType,
     MySQLConvertiblePrimaryTypeExt,
     MySQLConvertibleTypeExt,
+    ext_to_orig,
 )
 
 if typing.TYPE_CHECKING:
@@ -316,7 +315,7 @@ class Record(Model[_PK], abc.ABC, typing.Generic[_PK, _R]):
                 cursor,
                 cls._table_name,
                 cls._primary_key,
-                cog.core.sql_type_ext.ext_to_orig(primary_key_value),
+                ext_to_orig(primary_key_value),
                 lock_for_update=lock_for_update,
             )
         )
@@ -408,7 +407,7 @@ class RecordPatch(abc.ABC, typing.Generic[_R, _PK]):
         )
         primary_key_value_ext: ActivePrimaryValueExt[_PK] = getattr(self, primary_key)
         primary_key_value: ActivePrimaryValue[MySQLConvertiblePrimaryType] = (
-            cog.core.sql_active_value.ext_to_orig(primary_key_value_ext)
+            map_ext_to_orig(primary_key_value_ext)
         )
         to_upsert: dict[str, Set[mysql.connector.types.MySQLConvertibleType]] = {}
         for key, val in _iter_fields(self):
@@ -416,7 +415,7 @@ class RecordPatch(abc.ABC, typing.Generic[_R, _PK]):
                 continue
             val: ActiveValueExt[MySQLConvertibleTypeExt]
             if isinstance(val, Set):
-                to_upsert[key] = Set(cog.core.sql_type_ext.ext_to_orig(val.value))
+                to_upsert[key] = map_ext_to_orig(val)
         if not to_upsert:
             return None
         insert_or_upsert = upsert if or_update else insert
